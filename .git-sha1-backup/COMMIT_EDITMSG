@@ -1,0 +1,7 @@
+Initial commit: ValoStore storefront
+
+Next.js + TypeScript frontend (Tailwind, shadcn/ui, PWA) and FastAPI backend (PyMongo Async, JWT auth, Riot/valorant-api.com integration for weapons, skins, variants, and player lookup).
+
+Generated with [Devin](https://devin.ai)
+
+Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
