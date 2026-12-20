@@ -78,12 +78,12 @@ def _aware(ts: datetime | None) -> datetime:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
-def _to_aware(ts) -> datetime | None:
-    """Normalize a stored timestamp for equality checks.
+def _normalize_utc(ts, truncate_ms: bool = True) -> datetime | None:
+    """Normalize a timestamp to aware UTC at BSON millisecond precision.
 
-    PyMongo returns BSON datetimes as naive UTC by default, so a stored
-    ``expiration_time`` never compares equal to the aware datetime we
-    compute — which silently broke snapshot deduplication.
+    PyMongo returns BSON datetimes as naive and truncates to milliseconds,
+    so naive and aware values describing the same instant — or values that
+    differ only below millisecond precision — must compare equal.
     """
     if ts is None:
         return None
@@ -91,7 +91,13 @@ def _to_aware(ts) -> datetime | None:
         ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     if not isinstance(ts, datetime):
         return None
-    return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    else:
+        ts = ts.astimezone(timezone.utc)
+    if truncate_ms:
+        ts = ts.replace(microsecond=(ts.microsecond // 1000) * 1000)
+    return ts
 
 
 class StoreService:
@@ -120,8 +126,17 @@ class StoreService:
         providers stay distinguishable.
         """
         prov = provider or self._provider
-        payload = [o.model_dump(mode="json") for o in offers]
-        expiration = offers[0].expiration_time if offers else None
+        # Normalize every timestamp inside the payload and the top-level
+        # expiration to UTC milliseconds so BSON round-trips compare equal.
+        payload = [
+            o.model_copy(
+                update={"expiration_time": _normalize_utc(o.expiration_time)}
+            ).model_dump(mode="json")
+            for o in offers
+        ]
+        expiration = (
+            _normalize_utc(offers[0].expiration_time) if offers else None
+        )
         key = {
             "user_id": user_id,
             "market_type": market_type,
@@ -143,7 +158,7 @@ class StoreService:
             if (
                 latest is not None
                 and latest.get("offers") == payload
-                and _to_aware(latest.get("expiration_time")) == expiration
+                and _normalize_utc(latest.get("expiration_time")) == expiration
             ):
                 return
             doc = {

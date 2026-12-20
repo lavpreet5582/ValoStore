@@ -865,3 +865,29 @@ class TestManualHistoryIndependentOfProvider:
             db["store_history"].docs, key=lambda d: d.get("version") or 0
         )
         assert newest["offers"] == []
+
+
+class TestBsonRoundTripDeduplication:
+    def test_repeated_fetches_after_bson_roundtrip_make_one_snapshot(self):
+        """Regression: documents decoded from BSON have naive,
+        millisecond-truncated datetimes. Repeated unchanged fetches must
+        still dedupe to exactly one history snapshot."""
+        import bson
+
+        db = FakeDB()
+        svc = service(db)
+        # Microseconds beyond BSON precision exercise ms normalization.
+        exp = rotation.next_reset("daily") + timedelta(microseconds=123456)
+        run(svc.add_entry("u1", entry_body(skin_uuid="rt", expiration_time=exp)))
+
+        # Round-trip every stored doc through BSON, as PyMongo returns it.
+        for name in ("store_entries", "store_history"):
+            for i, doc in enumerate(db[name].docs):
+                db[name].docs[i] = bson.BSON(bson.BSON.encode(doc)).decode()
+
+        # Sanity: decoded datetimes really are naive now.
+        assert db["store_entries"].docs[0]["expiration_time"].tzinfo is None
+
+        for _ in range(3):
+            run(svc.daily_store("u1"))
+        assert len(db["store_history"].docs) == 1

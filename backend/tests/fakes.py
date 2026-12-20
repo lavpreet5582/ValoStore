@@ -1,10 +1,21 @@
 """In-memory async Mongo-like fakes for unit tests (no real MongoDB)."""
 
 import copy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
+
+
+def _norm(value):
+    """Normalize datetimes for comparison like MongoDB does server-side:
+    naive values are treated as UTC."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    return value
 
 
 def _match(doc: dict, query: dict) -> bool:
@@ -17,9 +28,10 @@ def _match(doc: dict, query: dict) -> bool:
             if not all(_match(doc, q) for q in condition):
                 return False
             continue
-        actual = doc.get(key)
+        actual = _norm(doc.get(key))
         if isinstance(condition, dict):
             for op, val in condition.items():
+                val = _norm(val)
                 if op == "$exists":
                     if (key in doc) != bool(val):
                         return False
@@ -43,7 +55,7 @@ def _match(doc: dict, query: dict) -> bool:
                         return False
                 else:
                     raise ValueError(f"unsupported op {op}")
-        elif actual != condition:
+        elif actual != _norm(condition):
             return False
     return True
 
@@ -68,7 +80,7 @@ class FakeCursor:
         for field, direction in reversed(specs):
             present = [d for d in self._docs if d.get(field) is not None]
             missing = [d for d in self._docs if d.get(field) is None]
-            present.sort(key=lambda d: d.get(field), reverse=direction < 0)
+            present.sort(key=lambda d: _norm(d.get(field)), reverse=direction < 0)
             self._docs = present + missing
         return self
 
