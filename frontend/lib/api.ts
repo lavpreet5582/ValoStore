@@ -225,6 +225,7 @@ export interface StoreHistorySnapshot {
   offers: StoreOffer[];
   captured_at: string;
   expiration_time: string | null;
+  version: number;
 }
 
 export interface StoreHistoryPage {

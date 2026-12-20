@@ -3,6 +3,7 @@
 import copy
 from types import SimpleNamespace
 
+from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 
 
@@ -62,9 +63,13 @@ class FakeCursor:
         self._docs = list(docs)
 
     def sort(self, key, direction=1):
-        self._docs.sort(
-            key=lambda d: (d.get(key) is None, d.get(key)), reverse=direction < 0
-        )
+        # Accepts "field" or [(field, direction), ...]; missing values sort last.
+        specs = key if isinstance(key, list) else [(key, direction)]
+        for field, direction in reversed(specs):
+            present = [d for d in self._docs if d.get(field) is not None]
+            missing = [d for d in self._docs if d.get(field) is None]
+            present.sort(key=lambda d: d.get(field), reverse=direction < 0)
+            self._docs = present + missing
         return self
 
     def skip(self, n):
@@ -112,7 +117,7 @@ class FakeCollection:
     # -- writes ----------------------------------------------------------
     async def insert_one(self, doc):
         stored = copy.deepcopy(doc)
-        stored.setdefault("_id", f"id-{self._next_id + 1}")
+        stored.setdefault("_id", ObjectId())
         # Enforce unique indexes like MongoDB does.
         for spec in self.indexes.values():
             if not spec.get("unique"):
@@ -124,8 +129,6 @@ class FakeCollection:
                 raise DuplicateKeyError(
                     f"E11000 duplicate key error for index on {keys}"
                 )
-        self._next_id += 1
-        stored["_id"] = f"id-{self._next_id}"
         self.docs.append(stored)
         return SimpleNamespace(inserted_id=stored["_id"])
 

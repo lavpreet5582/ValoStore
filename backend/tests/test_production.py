@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
 from app.api.deps import get_current_user
-from app.core.config import Settings
+from app.core.config import Settings, settings
 from app.schemas.store import StoreEntryCreate
 from app.services import rotation
 from app.services.migrations import NEW_ENTRY_INDEX_KEYS, migrate
@@ -326,7 +326,7 @@ class TestJwtSecurity:
                 "sub": "507f1f77bcf86cd799439011",
                 "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
             },
-            "test-secret-key-for-unit-tests",
+            settings.jwt_signing_secret,
             algorithm="HS256",
         )
         creds = HTTPAuthorizationCredentials(
@@ -346,8 +346,30 @@ class TestJwtSecurity:
         assert s.jwt_signing_secret == "dev-secret-change-me"
 
     def test_configured_secret_used(self):
-        s = Settings(jwt_secret="super-secret", debug=False)
-        assert s.jwt_signing_secret == "super-secret"
+        s = Settings(
+            jwt_secret="unit-test-signing-secret-0123456789abcdef", debug=False
+        )
+        assert s.jwt_signing_secret == "unit-test-signing-secret-0123456789abcdef"
+
+    def test_placeholder_secret_rejected_in_production(self):
+        for bad in ("dev-secret-change-me", "secret", "changeme", "super-secret"):
+            s = Settings(jwt_secret=bad, debug=False)
+            with pytest.raises(RuntimeError):
+                _ = s.jwt_signing_secret
+
+    def test_short_secret_rejected_in_production(self):
+        s = Settings(jwt_secret="x" * 20, debug=False)
+        with pytest.raises(RuntimeError):
+            _ = s.jwt_signing_secret
+
+    def test_low_entropy_secret_rejected_in_production(self):
+        s = Settings(jwt_secret="a" * 64, debug=False)
+        with pytest.raises(RuntimeError):
+            _ = s.jwt_signing_secret
+
+    def test_weak_secret_allowed_in_debug(self):
+        s = Settings(jwt_secret="x", debug=True)
+        assert s.jwt_signing_secret == "x"
 
 
 # ------------------------------------------------------------------- CORS
@@ -364,13 +386,19 @@ class TestCorsConfig:
         assert "http://192.168.1.50:3000" in s.cors_origin_list
 
     def test_wildcard_rejected_by_validate(self):
-        s = Settings(cors_origins="*", jwt_secret="x", debug=False)
+        s = Settings(
+            cors_origins="*",
+            jwt_secret="unit-test-signing-secret-0123456789abcdef",
+            debug=False,
+        )
         with pytest.raises(RuntimeError):
             s.validate()
 
     def test_validate_passes_with_explicit_origins(self):
         s = Settings(
-            cors_origins="http://localhost:3000", jwt_secret="x", debug=False
+            cors_origins="http://localhost:3000",
+            jwt_secret="unit-test-signing-secret-0123456789abcdef",
+            debug=False,
         )
         s.validate()
 
@@ -439,7 +467,7 @@ class TestMigration:
         assert doc["is_mock_data"] is True
         assert report["history_backfilled"] == 1
 
-    def test_dedupes_colliding_history_keys_without_deleting(self):
+    def test_assigns_versions_to_colliding_history_docs(self):
         db = FakeDB()
         ts = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
         for i in range(2):
@@ -450,14 +478,64 @@ class TestMigration:
                     "market_type": "daily",
                     "rotation_id": "daily:2026-12-10",
                     "provider": "mock",
-                    "captured_at": ts,
+                    "captured_at": ts + timedelta(minutes=i),
                 }
             )
-        run(migrate(db))
+        report = run(migrate(db))
         docs = db["store_history"].docs
         assert len(docs) == 2  # nothing deleted
-        rids = {d["rotation_id"] for d in docs}
-        assert len(rids) == 2  # keys disambiguated
+        assert {d["version"] for d in docs} == {1, 2}
+        # earlier capture got version 1
+        assert docs[0]["version"] == 1
+        assert report["history_versions_assigned"] == 2
+
+    def test_backfills_counters_from_active_entries(self):
+        db = FakeDB()
+        now = datetime.now(timezone.utc)
+        rid = rotation.current_rotation_id("daily")
+        future = now + timedelta(hours=1)
+        past = now - timedelta(hours=1)
+        # u1: 2 active + 1 expired daily entries in the current rotation
+        for i in range(2):
+            db["store_entries"].docs.append(
+                make_entry(skin_uuid=f"a{i}", rotation_id=rid, expiration_time=future)
+            )
+        db["store_entries"].docs.append(
+            make_entry(skin_uuid="gone", rotation_id=rid, expiration_time=past)
+        )
+        # u2: 1 active entry
+        db["store_entries"].docs.append(
+            make_entry(
+                user_id="u2", skin_uuid="b1", rotation_id=rid, expiration_time=future
+            )
+        )
+        # Stale counter that must be recalculated, not trusted.
+        db["store_counters"].docs.append(
+            {
+                "_id": "c-stale",
+                "user_id": "u1",
+                "market_type": "daily",
+                "rotation_id": rid,
+                "count": 99,
+            }
+        )
+        report = run(migrate(db))
+
+        def counter(user_id):
+            return next(
+                c
+                for c in db["store_counters"].docs
+                if c["user_id"] == user_id and c["rotation_id"] == rid
+            )
+
+        assert counter("u1")["count"] == 2  # expired entry excluded
+        assert counter("u2")["count"] == 1  # backfilled via upsert
+        assert report["counters_recalculated"] >= 2
+
+        # Idempotent: a second run changes nothing.
+        report2 = run(migrate(db))
+        assert report2["counters_recalculated"] == 0
+        assert counter("u1")["count"] == 2
 
     def test_idempotent_second_run(self):
         db = FakeDB()
@@ -478,3 +556,195 @@ class TestMigration:
             "market_type",
             "rotation_id",
         ]
+
+
+# ------------------------------------------------------- counter consistency
+class TestCounterConsistency:
+    def _counter(self, db, user_id="u1", market_type="daily"):
+        rid = rotation.current_rotation_id(market_type)
+        return next(
+            (
+                c
+                for c in db["store_counters"].docs
+                if c["user_id"] == user_id
+                and c["market_type"] == market_type
+                and c["rotation_id"] == rid
+            ),
+            None,
+        )
+
+    def test_delete_releases_slot_replacement_succeeds(self):
+        """Regression: 4 daily offers, delete one, add another -> must succeed."""
+        db = FakeDB()
+        svc = service(db)
+        created = [
+            run(svc.add_entry("u1", entry_body(skin_uuid=f"s{i}"))) for i in range(4)
+        ]
+        run(svc.delete_entry("u1", created[0].id))
+        replacement = run(svc.add_entry("u1", entry_body(skin_uuid="s-new")))
+        assert replacement.skin_uuid == "s-new"
+        # Slot accounting is exact: 4 active entries -> counter is 4 again.
+        assert self._counter(db)["count"] == 4
+        with pytest.raises(HTTPException) as exc:
+            run(svc.add_entry("u1", entry_body(skin_uuid="s-extra")))
+        assert exc.value.status_code == 409
+
+    def test_expired_entries_free_their_slots(self):
+        db = FakeDB()
+        svc = service(db)
+        for i in range(4):
+            run(svc.add_entry("u1", entry_body(skin_uuid=f"s{i}")))
+        # Expire one entry directly (as if its custom expiration passed).
+        db["store_entries"].docs[0]["expiration_time"] = (
+            datetime.now(timezone.utc) - timedelta(minutes=1)
+        )
+        run(svc.add_entry("u1", entry_body(skin_uuid="fresh")))
+        # The expired doc was purged and the new offer fit in the rotation.
+        assert len(db["store_entries"].docs) == 4
+        assert all(d["skin_uuid"] != "s0" for d in db["store_entries"].docs)
+        assert self._counter(db)["count"] == 4
+
+    def test_failed_insert_rolls_back_slot_reservation(self):
+        db = FakeDB()
+        svc = service(db)
+        coll = db["store_entries"]
+        original = coll.insert_one
+
+        async def boom(doc):
+            raise RuntimeError("simulated insert failure")
+
+        coll.insert_one = boom
+        try:
+            with pytest.raises(RuntimeError):
+                run(svc.add_entry("u1", entry_body(skin_uuid="s0")))
+        finally:
+            coll.insert_one = original
+        # Reservation was rolled back — the slot is free again.
+        counter = self._counter(db)
+        assert counter is None or counter["count"] == 0
+        run(svc.add_entry("u1", entry_body(skin_uuid="s1")))
+        assert self._counter(db)["count"] == 1
+
+    def test_duplicate_insert_rolls_back_slot_reservation(self):
+        db = FakeDB()
+
+        async def setup():
+            await db["store_entries"].create_index(
+                [
+                    ("user_id", 1),
+                    ("skin_uuid", 1),
+                    ("source", 1),
+                    ("market_type", 1),
+                    ("rotation_id", 1),
+                ],
+                unique=True,
+            )
+
+        run(setup())
+        svc = service(db)
+        run(svc.add_entry("u1", entry_body(skin_uuid="dup")))
+        with pytest.raises(HTTPException) as exc:
+            run(svc.add_entry("u1", entry_body(skin_uuid="dup")))
+        assert exc.value.status_code == 409
+        # Failed duplicate must not leak a slot.
+        assert self._counter(db)["count"] == 1
+
+    def test_repeated_delete_does_not_decrement_twice(self):
+        db = FakeDB()
+        svc = service(db)
+        entry = run(svc.add_entry("u1", entry_body()))
+        run(svc.delete_entry("u1", entry.id))
+        with pytest.raises(HTTPException) as exc:
+            run(svc.delete_entry("u1", entry.id))
+        assert exc.value.status_code == 404
+        counter = self._counter(db)
+        assert counter is None or counter["count"] == 0
+
+    def test_delete_without_counter_never_goes_negative(self):
+        db = FakeDB()
+        svc = service(db)
+        # Entry exists but no counter doc was ever created for it.
+        doc = make_entry()
+        from bson import ObjectId
+
+        doc["_id"] = ObjectId()
+        db["store_entries"].docs.append(doc)
+        run(svc.delete_entry("u1", str(doc["_id"])))
+        counter = self._counter(db)
+        assert counter is None or counter["count"] >= 0
+        assert db["store_counters"].docs == [] or all(
+            c["count"] >= 0 for c in db["store_counters"].docs
+        )
+
+
+# ---------------------------------------------------- versioned snapshots
+class TestVersionedHistory:
+    def _offer(self, skin_uuid, source="manual"):
+        from app.schemas.store import StoreOffer
+
+        return StoreOffer(
+            skin_uuid=skin_uuid,
+            original_price=1000,
+            discounted_price=700,
+            discount_percentage=30,
+            expiration_time=rotation.next_reset("daily"),
+            source=source,
+        )
+
+    def test_changed_offers_create_new_version(self):
+        db = FakeDB()
+        svc = service(db)
+        rid = rotation.current_rotation_id("daily")
+        run(svc._record_fetch("u1", "daily", rid, [self._offer("a")]))
+        run(svc._record_fetch("u1", "daily", rid, [self._offer("b")]))
+        page = run(svc.history("u1"))
+        assert page.total == 2
+        versions = sorted(s.version for s in page.items)
+        assert versions == [1, 2]
+        # Previous snapshot is preserved, not overwritten.
+        assert {o.skin_uuid for s in page.items for o in s.offers} == {"a", "b"}
+
+    def test_unchanged_offers_do_not_duplicate(self):
+        db = FakeDB()
+        svc = service(db)
+        rid = rotation.current_rotation_id("daily")
+        offers = [self._offer("a")]
+        run(svc._record_fetch("u1", "daily", rid, offers))
+        run(svc._record_fetch("u1", "daily", rid, offers))
+        run(svc._record_fetch("u1", "daily", rid, list(offers)))
+        assert run(svc.history("u1")).total == 1
+
+    def test_manual_add_and_delete_capture_snapshots(self):
+        db = FakeDB()
+        svc = service(db)
+        entry = run(svc.add_entry("u1", entry_body(skin_uuid="snap-me")))
+        page = run(svc.history("u1", market_type="daily"))
+        assert page.total == 1
+        assert page.items[0].offers[0].skin_uuid == "snap-me"
+        assert page.items[0].provider == "manual"
+
+        run(svc.delete_entry("u1", entry.id))
+        page = run(svc.history("u1", market_type="daily"))
+        assert page.total == 2
+        newest = page.items[0]
+        assert newest.version == 2
+        assert newest.offers == []
+
+    def test_snapshot_records_required_fields(self):
+        db = FakeDB()
+        svc = service(db)
+        rid = rotation.current_rotation_id("daily")
+        run(svc._record_fetch("u1", "daily", rid, [self._offer("x")]))
+        doc = db["store_history"].docs[0]
+        for field in (
+            "user_id",
+            "rotation_id",
+            "market_type",
+            "provider",
+            "offers",
+            "captured_at",
+            "expiration_time",
+            "version",
+        ):
+            assert field in doc
+        assert doc["captured_at"].tzinfo is not None

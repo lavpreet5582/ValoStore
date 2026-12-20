@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 from pydantic_settings import BaseSettings
 
 
@@ -17,6 +19,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24
 
+    # Minimum byte length for a production HS256 signing secret.
+    jwt_min_secret_bytes: int = 32
+
     # Store data provider: "mock" | "manual" | "riot"
     store_provider: str = "mock"
 
@@ -35,21 +40,63 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
+    # Well-known placeholder secrets that must never sign production tokens.
+    _PLACEHOLDER_JWT_SECRETS: ClassVar[frozenset] = frozenset(
+        {
+            "dev-secret-change-me",
+            "secret",
+            "changeme",
+            "change-me",
+            "jwt-secret",
+            "jwt_secret",
+            "your-secret",
+            "your-jwt-secret",
+            "super-secret",
+            "test-secret",
+            "password",
+        }
+    )
+
     @property
     def jwt_signing_secret(self) -> str:
         """Secret used to sign/verify JWTs.
 
         Falls back to a well-known dev secret ONLY in debug mode; in
-        production a missing JWT_SECRET is a startup error (see validate()).
+        production a missing, placeholder, or low-entropy JWT_SECRET is a
+        startup error (see validate()).
         """
         if self.jwt_secret:
-            return self.jwt_secret
-        if self.debug:
+            secret = self.jwt_secret
+        elif self.debug:
             return "dev-secret-change-me"
-        raise RuntimeError(
-            "JWT_SECRET is not configured. Set a long random JWT_SECRET "
-            "environment variable (required when DEBUG=false)."
-        )
+        else:
+            raise RuntimeError(
+                "JWT_SECRET is not configured. Set a long random JWT_SECRET "
+                "environment variable (required when DEBUG=false)."
+            )
+        if not self.debug:
+            self._validate_jwt_secret_strength(secret)
+        return secret
+
+    def _validate_jwt_secret_strength(self, secret: str) -> None:
+        """Reject placeholder or low-entropy secrets for HS256 production use."""
+        normalized = secret.strip().lower()
+        if normalized in self._PLACEHOLDER_JWT_SECRETS:
+            raise RuntimeError(
+                "JWT_SECRET is a known placeholder value. Generate a long "
+                "random secret (e.g. `python -c \"import secrets; "
+                "print(secrets.token_hex(32))\"`)."
+            )
+        if len(secret.encode("utf-8")) < self.jwt_min_secret_bytes:
+            raise RuntimeError(
+                f"JWT_SECRET must be at least {self.jwt_min_secret_bytes} "
+                "bytes of high-entropy material for HS256 production use."
+            )
+        if len(set(secret)) < 8:
+            raise RuntimeError(
+                "JWT_SECRET has insufficient entropy (too few distinct "
+                "characters). Generate a long random secret."
+            )
 
     def validate(self) -> None:
         """Fail fast on insecure/missing production configuration."""

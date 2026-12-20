@@ -74,6 +74,7 @@ class StoreHistorySnapshot(BaseModel):
     offers: list[StoreOffer]
     captured_at: datetime
     expiration_time: datetime | None = None
+    version: int = 1
 
 
 class StoreHistoryPage(BaseModel):
