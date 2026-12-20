@@ -1,7 +1,9 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.v1.router import router as v1_router
 from app.core.database import client, db
@@ -45,6 +47,32 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ValoStore API", version="0.2.0", lifespan=lifespan)
 
+
+class SafeErrorMiddleware:
+    """Convert unhandled exceptions into JSON 500s.
+
+    Must be added BEFORE CORSMiddleware so error responses still get CORS
+    headers — otherwise browsers surface them as opaque "failed to fetch".
+    """
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+        try:
+            await self.asgi_app(scope, receive, send)
+        except Exception:
+            logging.getLogger("valostore").exception("Unhandled request error")
+            response = JSONResponse(
+                {"detail": "Internal server error"}, status_code=500
+            )
+            await response(scope, receive, send)
+
+
+app.add_middleware(SafeErrorMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
