@@ -18,7 +18,11 @@ from app.schemas.store import (
     StoreResponse,
 )
 from app.services import rotation
-from app.services.store_provider import StoreProvider, get_store_provider
+from app.services.store_provider import (
+    ManualStoreProvider,
+    StoreProvider,
+    get_store_provider,
+)
 
 # Fallback limit if a market type is missing from rotation.MARKET_LIMITS.
 DEFAULT_ENTRY_LIMIT = 50
@@ -74,6 +78,22 @@ def _aware(ts: datetime | None) -> datetime:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
+def _to_aware(ts) -> datetime | None:
+    """Normalize a stored timestamp for equality checks.
+
+    PyMongo returns BSON datetimes as naive UTC by default, so a stored
+    ``expiration_time`` never compares equal to the aware datetime we
+    compute — which silently broke snapshot deduplication.
+    """
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if not isinstance(ts, datetime):
+        return None
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+
+
 class StoreService:
     def __init__(self, db: AsyncDatabase, provider: StoreProvider):
         self._db = db
@@ -89,6 +109,7 @@ class StoreService:
         market_type: str,
         rotation_id: str,
         offers: list[StoreOffer],
+        provider: StoreProvider | None = None,
     ):
         """Append an immutable versioned snapshot of the offers.
 
@@ -98,13 +119,14 @@ class StoreService:
         already holds identical offers, nothing is written. Mock and manual
         providers stay distinguishable.
         """
+        prov = provider or self._provider
         payload = [o.model_dump(mode="json") for o in offers]
         expiration = offers[0].expiration_time if offers else None
         key = {
             "user_id": user_id,
             "market_type": market_type,
             "rotation_id": rotation_id,
-            "provider": self._provider.name,
+            "provider": prov.name,
         }
         collection = self._db["store_history"]
 
@@ -121,12 +143,12 @@ class StoreService:
             if (
                 latest is not None
                 and latest.get("offers") == payload
-                and latest.get("expiration_time") == expiration
+                and _to_aware(latest.get("expiration_time")) == expiration
             ):
                 return
             doc = {
                 **key,
-                "is_mock_data": self._provider.is_mock,
+                "is_mock_data": prov.is_mock,
                 "offers": payload,
                 "captured_at": datetime.now(timezone.utc),
                 "expiration_time": expiration,
@@ -290,11 +312,18 @@ class StoreService:
                 await self._release_slot(user_id, market_type, rotation_id)
 
     async def _snapshot_market(self, user_id: str, market_type: str) -> None:
-        """Record a history snapshot after a successful entry mutation."""
-        method_name = _MARKET_FETCHERS.get(market_type)
-        if not method_name:
-            return
-        method = getattr(self._provider, method_name, None)
+        """Record a history snapshot after a successful entry mutation.
+
+        Manual entries are always snapshotted through ManualStoreProvider so
+        their history is captured even when STORE_PROVIDER=mock serves the
+        public store endpoints. The snapshot is attributed to provider
+        "manual", keeping it distinguishable from mock history.
+        """
+        if market_type in ("daily", "night_market"):
+            provider = ManualStoreProvider(self._db)
+        else:
+            provider = self._provider
+        method = getattr(provider, _MARKET_FETCHERS.get(market_type, ""), None)
         if method is None:
             return
         try:
@@ -308,7 +337,11 @@ class StoreService:
             )
             return
         await self._record_fetch(
-            user_id, market_type, rotation.current_rotation_id(market_type), offers
+            user_id,
+            market_type,
+            rotation.current_rotation_id(market_type),
+            offers,
+            provider=provider,
         )
 
     async def add_entry(self, user_id: str, body: StoreEntryCreate) -> StoreEntryOut:

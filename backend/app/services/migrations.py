@@ -157,21 +157,18 @@ async def _assign_history_versions(db: AsyncDatabase) -> int:
 
 
 async def _backfill_counters(db: AsyncDatabase) -> int:
-    """Recalculate store_counters from active (unexpired) store_entries.
+    """Recalculate store_counters from store_entries reservations.
 
-    Counts are grouped by (user_id, market_type, rotation_id) and written as
-    absolute values, so the migration is idempotent and self-healing.
-    Expired entries do not consume slots. No user data is deleted.
+    A counter slot is reserved when an entry is inserted and released only
+    when the entry is deleted or purged as expired — so EVERY entry in a
+    rotation holds a slot, including expired ones awaiting purge. Counting
+    only unexpired entries here would make later slot releases decrement
+    counters twice. Counts are grouped by (user_id, market_type,
+    rotation_id) and written as absolute values, so the migration is
+    idempotent and self-healing. No user data is deleted.
     """
-    now = datetime.now(timezone.utc)
     counts: dict[tuple, int] = defaultdict(int)
     async for doc in db["store_entries"].find({}):
-        expiration = doc.get("expiration_time")
-        if expiration is not None:
-            if expiration.tzinfo is None:
-                expiration = expiration.replace(tzinfo=timezone.utc)
-            if expiration <= now:
-                continue  # expired entries hold no slot
         rotation_id = doc.get("rotation_id")
         if not rotation_id:
             continue
