@@ -24,6 +24,8 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
+  // Never cache API responses (authenticated or otherwise).
+  if (url.pathname.startsWith("/api/")) return;
   if (url.origin !== self.location.origin) return;
 
   // Network-first for pages, cache-first for static assets.
