@@ -489,13 +489,14 @@ class TestMigration:
         assert docs[0]["version"] == 1
         assert report["history_versions_assigned"] == 2
 
-    def test_backfills_counters_from_active_entries(self):
+    def test_backfills_counters_from_entries(self):
         db = FakeDB()
-        now = datetime.now(timezone.utc)
         rid = rotation.current_rotation_id("daily")
-        future = now + timedelta(hours=1)
-        past = now - timedelta(hours=1)
-        # u1: 2 active + 1 expired daily entries in the current rotation
+        future = datetime.now(timezone.utc) + timedelta(hours=1)
+        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        # u1: 2 active + 1 expired daily entries in the current rotation.
+        # Expired entries still hold reserved slots until purged/deleted,
+        # so they MUST be counted — otherwise later releases double-decrement.
         for i in range(2):
             db["store_entries"].docs.append(
                 make_entry(skin_uuid=f"a{i}", rotation_id=rid, expiration_time=future)
@@ -528,14 +529,42 @@ class TestMigration:
                 if c["user_id"] == user_id and c["rotation_id"] == rid
             )
 
-        assert counter("u1")["count"] == 2  # expired entry excluded
+        assert counter("u1")["count"] == 3  # all reserved slots, incl. expired
         assert counter("u2")["count"] == 1  # backfilled via upsert
         assert report["counters_recalculated"] >= 2
 
         # Idempotent: a second run changes nothing.
         report2 = run(migrate(db))
         assert report2["counters_recalculated"] == 0
-        assert counter("u1")["count"] == 2
+        assert counter("u1")["count"] == 3
+
+    def test_no_double_decrement_after_migration_and_delete(self):
+        """Regression: expired entry deleted after migration must release
+        exactly one slot — the counter must equal remaining entry count."""
+        from bson import ObjectId
+
+        db = FakeDB()
+        rid = rotation.current_rotation_id("daily")
+        now = datetime.now(timezone.utc)
+        expired_id = ObjectId()
+        for i, exp in enumerate(
+            [now + timedelta(hours=1), now + timedelta(hours=1), now - timedelta(hours=1)]
+        ):
+            doc = make_entry(
+                skin_uuid=f"e{i}", rotation_id=rid, expiration_time=exp
+            )
+            if i == 2:
+                doc["_id"] = expired_id
+            db["store_entries"].docs.append(doc)
+
+        run(migrate(db))
+        svc = service(db)
+        run(svc.delete_entry("u1", str(expired_id)))
+
+        counter = next(c for c in db["store_counters"].docs if c["user_id"] == "u1")
+        remaining = len(db["store_entries"].docs)
+        assert remaining == 2
+        assert counter["count"] == remaining  # not decremented twice
 
     def test_idempotent_second_run(self):
         db = FakeDB()
@@ -748,3 +777,91 @@ class TestVersionedHistory:
         ):
             assert field in doc
         assert doc["captured_at"].tzinfo is not None
+
+    def test_dedupe_survives_naive_bson_datetime(self):
+        """Regression: PyMongo returns naive datetimes — snapshot dedupe
+        must still recognize identical offers instead of duplicating."""
+        db = FakeDB()
+        svc = service(db)
+        rid = rotation.current_rotation_id("daily")
+        offer = self._offer("a")
+        payload = [offer.model_dump(mode="json")]
+        # Simulate a doc round-tripped through BSON: expiration_time naive.
+        db["store_history"].docs.append(
+            {
+                "_id": "h-naive",
+                "user_id": "u1",
+                "market_type": "daily",
+                "rotation_id": rid,
+                "provider": "manual",
+                "is_mock_data": False,
+                "offers": payload,
+                "captured_at": datetime.now(timezone.utc),
+                "expiration_time": offer.expiration_time.replace(tzinfo=None),
+                "version": 1,
+            }
+        )
+        run(svc._record_fetch("u1", "daily", rid, [offer]))
+        run(svc._record_fetch("u1", "daily", rid, [offer]))
+        assert run(svc.history("u1")).total == 1  # no duplicates
+
+
+class _StubMockProvider:
+    """Minimal provider stand-in that is NOT manual-backed."""
+
+    name = "mock"
+    is_mock = True
+
+    async def get_daily_store(self, user_id=None):
+        from app.schemas.store import StoreOffer
+
+        return [
+            StoreOffer(
+                skin_uuid="mock-only-skin",
+                original_price=500,
+                discounted_price=400,
+                discount_percentage=20,
+                expiration_time=rotation.next_reset("daily"),
+                source="mock",
+            )
+        ]
+
+    async def get_night_market(self, user_id=None):
+        return []
+
+    async def get_featured_bundles(self, user_id=None):
+        return []
+
+    async def get_wallet(self, user_id=None):
+        return {}
+
+    async def get_inventory(self, user_id=None):
+        return []
+
+
+class TestManualHistoryIndependentOfProvider:
+    def test_add_entry_snapshots_manual_offers_in_mock_mode(self):
+        """Regression: with STORE_PROVIDER=mock, manual entry mutations must
+        still record manual history — not mock offers or nothing."""
+        db = FakeDB()
+        svc = StoreService(db, _StubMockProvider())
+        entry = run(svc.add_entry("u1", entry_body(skin_uuid="manual-skin")))
+
+        docs = [
+            d
+            for d in db["store_history"].docs
+            if d["market_type"] == "daily"
+        ]
+        assert len(docs) == 1
+        snap = docs[0]
+        assert snap["provider"] == "manual"
+        assert snap["is_mock_data"] is False
+        assert snap["offers"][0]["skin_uuid"] == "manual-skin"
+
+        run(svc.delete_entry("u1", entry.id))
+        versions = sorted(d["version"] for d in db["store_history"].docs)
+        assert versions == [1, 2]  # delete captured a new immutable version
+        newest = max(
+            db["store_history"].docs, key=lambda d: d.get("version") or 0
+        )
+        assert newest["offers"] == []
