@@ -27,8 +27,15 @@ async def ensure_indexes():
     await db["store_entries"].create_index(
         [("user_id", 1), ("created_at", -1)]
     )
+    # Versioned immutable snapshots: many versions may exist per rotation.
     await db["store_history"].create_index(
-        [("user_id", 1), ("market_type", 1), ("rotation_id", 1), ("provider", 1)],
+        [
+            ("user_id", 1),
+            ("market_type", 1),
+            ("rotation_id", 1),
+            ("provider", 1),
+            ("version", 1),
+        ],
         unique=True,
     )
     await db["store_history"].create_index(

@@ -1,5 +1,6 @@
 """Business logic for store offers, history snapshots, and manual entries."""
 
+import logging
 from datetime import datetime, timezone
 
 from bson import ObjectId
@@ -21,6 +22,14 @@ from app.services.store_provider import StoreProvider, get_store_provider
 
 # Fallback limit if a market type is missing from rotation.MARKET_LIMITS.
 DEFAULT_ENTRY_LIMIT = 50
+
+logger = logging.getLogger("valostore.store")
+
+_MARKET_FETCHERS = {
+    "daily": "get_daily_store",
+    "night_market": "get_night_market",
+    "bundles": "get_featured_bundles",
+}
 
 
 def _entry_out(doc: dict) -> StoreEntryOut:
@@ -55,7 +64,14 @@ def _snapshot_out(doc: dict) -> StoreHistorySnapshot:
         offers=[StoreOffer(**o) for o in doc.get("offers", [])],
         captured_at=doc.get("captured_at") or doc.get("fetched_at") or doc.get("created_at"),
         expiration_time=doc.get("expiration_time"),
+        version=doc.get("version", 1),
     )
+
+
+def _aware(ts: datetime | None) -> datetime:
+    if ts is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
 class StoreService:
@@ -74,36 +90,57 @@ class StoreService:
         rotation_id: str,
         offers: list[StoreOffer],
     ):
-        """Persist an immutable-ish snapshot of the offers for this rotation.
+        """Append an immutable versioned snapshot of the offers.
 
-        One document per (user, market_type, rotation_id, provider); the
-        offers payload is replaced on each fetch while captured_at keeps the
-        first capture time. Mock and manual providers stay distinguishable.
+        Snapshots are never updated in place: each change produces a new
+        document with an incrementing `version` per
+        (user, market_type, rotation_id, provider). If the newest snapshot
+        already holds identical offers, nothing is written. Mock and manual
+        providers stay distinguishable.
         """
-        now = datetime.now(timezone.utc)
+        payload = [o.model_dump(mode="json") for o in offers]
         expiration = offers[0].expiration_time if offers else None
-        await self._db["store_history"].update_one(
-            {
-                "user_id": user_id,
-                "market_type": market_type,
-                "rotation_id": rotation_id,
-                "provider": self._provider.name,
-            },
-            {
-                "$set": {
-                    "market_type": market_type,
-                    "rotation_id": rotation_id,
-                    "provider": self._provider.name,
-                    "is_mock_data": self._provider.is_mock,
-                    "offers": [o.model_dump(mode="json") for o in offers],
-                    "expiration_time": expiration,
-                },
-                "$setOnInsert": {
-                    "user_id": user_id,
-                    "captured_at": now,
-                },
-            },
-            upsert=True,
+        key = {
+            "user_id": user_id,
+            "market_type": market_type,
+            "rotation_id": rotation_id,
+            "provider": self._provider.name,
+        }
+        collection = self._db["store_history"]
+
+        for _ in range(2):  # one retry on a concurrent version collision
+            docs = await collection.find(key).to_list(length=None)
+            latest = max(
+                docs,
+                key=lambda d: (
+                    d.get("version") or 0,
+                    _aware(d.get("captured_at") or d.get("fetched_at")),
+                ),
+                default=None,
+            )
+            if (
+                latest is not None
+                and latest.get("offers") == payload
+                and latest.get("expiration_time") == expiration
+            ):
+                return
+            doc = {
+                **key,
+                "is_mock_data": self._provider.is_mock,
+                "offers": payload,
+                "captured_at": datetime.now(timezone.utc),
+                "expiration_time": expiration,
+                "version": (latest.get("version") or 0) + 1 if latest else 1,
+            }
+            try:
+                await collection.insert_one(doc)
+                return
+            except DuplicateKeyError:
+                continue  # another writer claimed this version; re-read and retry
+        logger.warning(
+            "Could not record store history snapshot for %s/%s",
+            user_id,
+            rotation_id,
         )
 
     def _response(
@@ -169,7 +206,7 @@ class StoreService:
         cursor = (
             self._db["store_history"]
             .find(query)
-            .sort("captured_at", -1)
+            .sort([("captured_at", -1), ("version", -1)])
             .skip((page - 1) * page_size)
             .limit(page_size)
         )
@@ -181,7 +218,29 @@ class StoreService:
             page_size=page_size,
         )
 
-    async def _acquire_slot(self, user_id: str, market_type: str) -> None:
+    @staticmethod
+    def _counter_key(user_id: str, market_type: str, rotation_id: str) -> dict:
+        return {
+            "user_id": user_id,
+            "market_type": market_type,
+            "rotation_id": rotation_id,
+        }
+
+    async def _release_slot(
+        self, user_id: str, market_type: str, rotation_id: str
+    ) -> None:
+        """Release one reserved slot, never driving the counter negative.
+
+        The `count > 0` filter makes the decrement conditional, so repeated
+        or unmatched releases are no-ops and concurrent releases cannot
+        race the counter below zero.
+        """
+        await self._db["store_counters"].find_one_and_update(
+            {**self._counter_key(user_id, market_type, rotation_id), "count": {"$gt": 0}},
+            {"$inc": {"count": -1}},
+        )
+
+    async def _acquire_slot(self, user_id: str, market_type: str) -> str:
         """Atomically reserve one offer slot for the current rotation.
 
         Uses an atomic $inc on a per-rotation counter so concurrent requests
@@ -189,11 +248,7 @@ class StoreService:
         """
         limit = rotation.MARKET_LIMITS.get(market_type, DEFAULT_ENTRY_LIMIT)
         rotation_id = rotation.current_rotation_id(market_type)
-        key = {
-            "user_id": user_id,
-            "market_type": market_type,
-            "rotation_id": rotation_id,
-        }
+        key = self._counter_key(user_id, market_type, rotation_id)
         result = await self._db["store_counters"].find_one_and_update(
             key,
             {"$inc": {"count": 1}, "$setOnInsert": {**key}},
@@ -202,13 +257,59 @@ class StoreService:
         )
         count = (result or {}).get("count", 1)
         if count > limit:
-            await self._db["store_counters"].update_one(key, {"$inc": {"count": -1}})
+            await self._release_slot(user_id, market_type, rotation_id)
             raise HTTPException(
                 status_code=409,
                 detail=f"Maximum of {limit} {market_type.replace('_', ' ')} "
                 "offers reached for this rotation",
             )
         return rotation_id
+
+    async def _purge_expired_entries(self, user_id: str, market_type: str) -> None:
+        """Delete expired entries in the current rotation and free their slots.
+
+        Expired offers are no longer served by the provider, so they must not
+        keep consuming rotation slots.
+        """
+        now = datetime.now(timezone.utc)
+        rotation_id = rotation.current_rotation_id(market_type, now)
+        cursor = self._db["store_entries"].find(
+            {
+                "user_id": user_id,
+                "market_type": market_type,
+                "rotation_id": rotation_id,
+                "expiration_time": {"$lte": now},
+            }
+        )
+        expired = await cursor.to_list(length=None)
+        for entry in expired:
+            result = await self._db["store_entries"].delete_one(
+                {"_id": entry["_id"], "user_id": user_id}
+            )
+            if result.deleted_count:
+                await self._release_slot(user_id, market_type, rotation_id)
+
+    async def _snapshot_market(self, user_id: str, market_type: str) -> None:
+        """Record a history snapshot after a successful entry mutation."""
+        method_name = _MARKET_FETCHERS.get(market_type)
+        if not method_name:
+            return
+        method = getattr(self._provider, method_name, None)
+        if method is None:
+            return
+        try:
+            offers = await method(user_id)
+        except Exception:
+            logger.warning(
+                "Post-write snapshot fetch failed for %s/%s",
+                user_id,
+                market_type,
+                exc_info=True,
+            )
+            return
+        await self._record_fetch(
+            user_id, market_type, rotation.current_rotation_id(market_type), offers
+        )
 
     async def add_entry(self, user_id: str, body: StoreEntryCreate) -> StoreEntryOut:
         original = body.original_price
@@ -228,6 +329,7 @@ class StoreService:
         if expiration <= now:
             raise HTTPException(status_code=400, detail="expiration_time must be in the future")
 
+        await self._purge_expired_entries(user_id, body.market_type)
         rotation_id = await self._acquire_slot(user_id, body.market_type)
 
         doc = {
@@ -251,16 +353,13 @@ class StoreService:
         try:
             result = await self._db["store_entries"].insert_one(doc)
         except DuplicateKeyError:
-            await self._db["store_counters"].update_one(
-                {
-                    "user_id": user_id,
-                    "market_type": body.market_type,
-                    "rotation_id": rotation_id,
-                },
-                {"$inc": {"count": -1}},
-            )
+            await self._release_slot(user_id, body.market_type, rotation_id)
             raise HTTPException(status_code=409, detail="Entry already exists")
+        except Exception:
+            await self._release_slot(user_id, body.market_type, rotation_id)
+            raise
         doc["_id"] = result.inserted_id
+        await self._snapshot_market(user_id, body.market_type)
         return _entry_out(doc)
 
     async def delete_entry(self, user_id: str, entry_id: str) -> None:
@@ -268,8 +367,20 @@ class StoreService:
             oid = ObjectId(entry_id)
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid entry id")
+        entry = await self._db["store_entries"].find_one(
+            {"_id": oid, "user_id": user_id}
+        )
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Entry not found")
         result = await self._db["store_entries"].delete_one(
             {"_id": oid, "user_id": user_id}
         )
         if result.deleted_count == 0:
             raise HTTPException(status_code=404, detail="Entry not found")
+        # Release the reserved slot exactly once — a repeated delete finds no
+        # document and returns 404 before reaching this point.
+        if entry.get("rotation_id"):
+            await self._release_slot(
+                user_id, entry.get("market_type") or "daily", entry["rotation_id"]
+            )
+        await self._snapshot_market(user_id, entry.get("market_type") or "daily")
