@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24
 
+    # Store data provider: "mock" | "manual" | "riot"
+    store_provider: str = "mock"
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 

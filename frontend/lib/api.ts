@@ -168,3 +168,208 @@ export async function getValorantMatches(
   }
   return res.json();
 }
+
+// ---------------------------------------------------------------------------
+// Personal store / wishlist / settings API (JWT-authenticated)
+// ---------------------------------------------------------------------------
+
+export interface StoreOffer {
+  skin_uuid: string;
+  skin_name: string | null;
+  weapon_name: string | null;
+  display_icon: string | null;
+  content_tier: string | null;
+  original_price: number;
+  discounted_price: number;
+  discount_percentage: number;
+  currency: string;
+  expiration_time: string;
+  source: string;
+  entry_id?: string | null;
+}
+
+export interface StoreResponse {
+  kind: string;
+  provider: string;
+  is_mock_data: boolean;
+  offers: StoreOffer[];
+}
+
+export interface StoreEntry {
+  id: string;
+  skin_uuid: string;
+  skin_name: string | null;
+  weapon_name: string | null;
+  display_icon: string | null;
+  content_tier: string | null;
+  original_price: number;
+  discounted_price: number;
+  discount_percentage: number;
+  currency: string;
+  expiration_time: string;
+  source: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface StoreEntryInput {
+  skin_uuid: string;
+  skin_name?: string | null;
+  weapon_name?: string | null;
+  display_icon?: string | null;
+  content_tier?: string | null;
+  original_price: number;
+  discounted_price: number;
+  currency?: string;
+  expiration_time?: string | null;
+  note?: string | null;
+}
+
+export interface WishlistItem {
+  skin_uuid: string;
+  skin_name: string | null;
+  display_icon: string | null;
+  content_tier: string | null;
+  added_at: string;
+  matched_in_entries: boolean;
+}
+
+export interface NotificationPreferences {
+  wishlist_alerts: boolean;
+  store_refresh: boolean;
+  night_market: boolean;
+  bundles: boolean;
+  updated_at: string | null;
+}
+
+export interface VpPack {
+  vp_amount: number;
+  inr_price: number;
+}
+
+export interface UserSettings {
+  vp_packs: VpPack[];
+  currency: string;
+  updated_at: string | null;
+}
+
+export interface WalletInfo {
+  provider: string;
+  vp_balance: number | null;
+  currency: string;
+  note: string | null;
+}
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("valostore_token");
+}
+
+export function isAuthenticated(): boolean {
+  return getAuthToken() !== null;
+}
+
+async function authedFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  if (!token) {
+    throw new Error("Please log in to continue.");
+  }
+  const res = await fetch(`${API_URL}/api/v1${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers ?? {}),
+    },
+    cache: "no-store",
+  });
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail ?? `Request failed: ${res.status}`);
+  }
+  return res.json();
+}
+
+export function getDailyStore(): Promise<StoreResponse> {
+  return authedFetch("/store/daily");
+}
+
+export function getNightMarket(): Promise<StoreResponse> {
+  return authedFetch("/store/night-market");
+}
+
+export function getStoreBundles(): Promise<StoreResponse> {
+  return authedFetch("/store/bundles");
+}
+
+export function getStoreHistory(): Promise<StoreEntry[]> {
+  return authedFetch("/store/history");
+}
+
+export function addStoreEntry(input: StoreEntryInput): Promise<StoreEntry> {
+  return authedFetch("/store/entries", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteStoreEntry(id: string): Promise<void> {
+  return authedFetch(`/store/entries/${id}`, { method: "DELETE" });
+}
+
+export function getWallet(): Promise<WalletInfo> {
+  return authedFetch("/store/wallet");
+}
+
+export function getWishlist(q?: string): Promise<WishlistItem[]> {
+  const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+  return authedFetch(`/wishlist${qs}`);
+}
+
+export function addWishlistItem(item: {
+  skin_uuid: string;
+  skin_name?: string | null;
+  display_icon?: string | null;
+  content_tier?: string | null;
+}): Promise<WishlistItem> {
+  return authedFetch("/wishlist", {
+    method: "POST",
+    body: JSON.stringify(item),
+  });
+}
+
+export function removeWishlistItem(skinUuid: string): Promise<void> {
+  return authedFetch(`/wishlist/${encodeURIComponent(skinUuid)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getNotificationPreferences(): Promise<NotificationPreferences> {
+  return authedFetch("/notifications/preferences");
+}
+
+export function updateNotificationPreferences(
+  prefs: Partial<Omit<NotificationPreferences, "updated_at">>
+): Promise<NotificationPreferences> {
+  return authedFetch("/notifications/preferences", {
+    method: "PUT",
+    body: JSON.stringify(prefs),
+  });
+}
+
+export function getUserSettings(): Promise<UserSettings> {
+  return authedFetch("/settings");
+}
+
+export function updateUserSettings(settings: {
+  vp_packs?: VpPack[];
+  currency?: string;
+}): Promise<UserSettings> {
+  return authedFetch("/settings", {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
+}

@@ -7,8 +7,8 @@ export default function manifest(): MetadataRoute.Manifest {
     description: "ValoStore storefront",
     start_url: "/",
     display: "standalone",
-    background_color: "#ffffff",
-    theme_color: "#0a0a0a",
+    background_color: "#0F1923",
+    theme_color: "#0F1923",
     icons: [
       {
         src: "/icons/icon.svg",

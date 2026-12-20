@@ -1,6 +1,8 @@
 # ValoStore
 
-A Valorant-themed digital storefront — browse weapons, skins, chroma variants, and upgrade levels with live data, look up player stats, and buy items.
+A VALORANT personal store companion — daily store offers, Night Market, bundles, wishlist tracking, offer history, and a VP→INR calculator, alongside weapon/skin browsing and player lookup.
+
+> Fan project — not affiliated with or endorsed by Riot Games. Store offers shown by the default `mock` provider are **sample data** built from real skin catalog data — they are not your actual in-game store.
 
 > Fan project — not affiliated with or endorsed by Riot Games.
 
@@ -24,17 +26,17 @@ A Valorant-themed digital storefront — browse weapons, skins, chroma variants,
 ValoStore/
 ├── backend/                  # FastAPI application
 │   ├── app/
-│   │   ├── api/v1/           # Route handlers (auth, items, valorant)
+│   │   ├── api/v1/           # Route handlers (auth, items, valorant, store, wishlist, notifications, settings)
 │   │   ├── core/             # Config, DB client, security/JWT
 │   │   ├── models/           # DB models
 │   │   ├── schemas/          # Pydantic request/response schemas
-│   │   ├── services/         # riot.py, valorant_api.py integrations
+│   │   ├── services/         # riot.py, valorant_api.py, store_provider.py, store_service.py, wishlist_service.py
 │   │   └── main.py           # App entrypoint + CORS
 │   ├── .env.example          # Environment template
 │   └── requirements.txt
 └── frontend/                 # Next.js application
-    ├── app/                  # Routes: /, /login, /signup, /valorant, ...
-    ├── components/           # UI components (shadcn + custom)
+    ├── app/                  # Routes: /, /dashboard, /store, /night-market, /wishlist, /history, /bundles, /settings, /valorant, ...
+    ├── components/           # UI components (shadcn + store/* + app shell)
     ├── lib/api.ts            # Typed API client
     └── public/sw.js          # Service worker (PWA)
 ```
@@ -69,6 +71,7 @@ API docs: http://localhost:8000/docs
 | `VALORANT_REGION` | Valorant shard (`na1`, `eu`, `ap`, `kr`, `br`, `latam`) | `ap` |
 | `JWT_SECRET` | Token signing secret (**change in production**) | `dev-secret-change-me` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | JWT lifetime | `1440` |
+| `STORE_PROVIDER` | Store data provider: `mock`, `manual`, or `riot` (stub) | `mock` |
 
 ## Frontend setup
 
@@ -87,12 +90,17 @@ App: http://localhost:3000
 
 ## Features
 
+- **Personal dashboard** — `/dashboard` overview with provider status, wallet placeholder, wishlist stats, and store rotation countdown
+- **Store offers** — daily store (4 offers), Night Market (6 offers), featured bundles; offers carry skin UUID, name, weapon, icon, tier, prices, discount %, currency, expiration, and source
+- **Wishlist** — per-user wishlist persisted in MongoDB with duplicate prevention, search, skin preview, and matching against recorded offers
+- **Offer history** — record manual offers or save entries; powers the `manual` provider
+- **VP → INR calculator** — user-configured regional VP pack prices (stored in `user_settings`) with proportional value, minimum purchase cost, and leftover VP
 - **Storefront** — product grid backed by MongoDB `items` collection
-- **Auth** — email/password signup & login, JWT sessions (`/api/v1/auth/*`)
+- **Auth** — email/password signup & login, JWT sessions (`/api/v1/auth/*`); all personal endpoints derive the user from the JWT
 - **Valorant catalog** — weapons → skins → chroma variants & upgrade levels, with images and in-game style videos
 - **Player lookup** — resolve `name#tag` Riot IDs and view recent match history
-- **PWA** — installable, offline-capable service worker
-- **Responsive** — mobile-first layout with skeleton loading states
+- **PWA** — installable service worker; `/api/` responses are never cached
+- **Responsive** — mobile-first layout, desktop sidebar + mobile bottom nav, skeleton loading states
 
 ## API endpoints
 
@@ -109,6 +117,42 @@ App: http://localhost:3000
 | `GET` | `/api/v1/valorant/weapons` | All weapons + their skins |
 | `GET` | `/api/v1/valorant/skins` | All skins (Riot → community fallback) |
 | `GET` | `/api/v1/valorant/skins/{uuid}` | Skin detail: chromas, levels, videos |
+| `GET` | `/api/v1/store/daily` | Daily store offers (JWT) |
+| `GET` | `/api/v1/store/night-market` | Night Market offers (JWT) |
+| `GET` | `/api/v1/store/bundles` | Featured bundle offers (JWT) |
+| `GET` | `/api/v1/store/history` | Recorded store entries (JWT) |
+| `POST` | `/api/v1/store/entries` | Add a manual offer (JWT) |
+| `DELETE` | `/api/v1/store/entries/{id}` | Delete a recorded offer (JWT) |
+| `GET` | `/api/v1/store/wallet` | Wallet info from provider (JWT) |
+| `GET` | `/api/v1/store/inventory` | Inventory from provider (JWT) |
+| `GET` | `/api/v1/wishlist?q=` | List wishlist, optional name/uuid filter (JWT) |
+| `POST` | `/api/v1/wishlist` | Add skin to wishlist (JWT, 409 on duplicate) |
+| `DELETE` | `/api/v1/wishlist/{skin_uuid}` | Remove skin from wishlist (JWT) |
+| `GET` | `/api/v1/notifications/preferences` | Notification preferences (JWT) |
+| `PUT` | `/api/v1/notifications/preferences` | Update notification preferences (JWT) |
+| `GET` | `/api/v1/settings` | User settings incl. VP packs (JWT) |
+| `PUT` | `/api/v1/settings` | Update user settings (JWT) |
+
+### Store providers
+
+`app/services/store_provider.py` defines the `StoreProvider` interface (`get_daily_store`, `get_night_market`, `get_featured_bundles`, `get_wallet`, `get_inventory`) with three implementations:
+
+- **`MockStoreProvider`** (default) — deterministic daily-rotating sample offers built from real valorant-api.com skin data (real UUIDs, icons, tiers). Clearly labelled `source: "mock"` / `is_mock_data: true` in API responses and badged "Sample" in the UI.
+- **`ManualStoreProvider`** — serves offers the user entered via `POST /api/v1/store/entries`.
+- **`RiotStoreProvider`** — stub returning `501`; reserved for a future **authorized** Riot integration. The app never collects Riot passwords, cookies, or session credentials.
+
+### Database collections
+
+Created/indexed at startup (`app/main.py` lifespan): `wishlists` (unique `user_id+skin_uuid`), `store_entries` (unique `user_id+skin_uuid+source`, sorted by `created_at`), `store_history` (unique per user/kind/rotation), `skin_catalogue` (unique `skin_uuid`, reserved for a synced catalogue), `notification_preferences` (unique `user_id`), `user_settings` (unique `user_id`).
+
+### Testing
+
+```powershell
+cd backend
+python -m pytest tests -q
+```
+
+Unit tests cover the store providers, pricing math, provider factory, and schema validation (no database required).
 
 ## Valorant data
 

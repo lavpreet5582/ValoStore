@@ -1,16 +1,14 @@
 from datetime import datetime, timezone
 
-import jwt
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pymongo.asynchronous.database import AsyncDatabase
 
+from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.security import create_access_token, hash_password, verify_password
 from app.schemas.auth import AuthResponse, LoginIn, RegisterIn, UserOut
 
 router = APIRouter()
-bearer = HTTPBearer(auto_error=False)
 
 
 def _user_out(doc: dict) -> UserOut:
@@ -49,29 +47,5 @@ async def login(body: LoginIn, db: AsyncDatabase = Depends(get_db)):
 
 
 @router.get("/me", response_model=UserOut)
-async def me(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-    db: AsyncDatabase = Depends(get_db),
-):
-    if credentials is None:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    from app.core.config import settings
-
-    try:
-        payload = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-        )
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    from bson import ObjectId
-
-    try:
-        user = await db["users"].find_one({"_id": ObjectId(payload["sub"])})
-    except Exception:
-        user = None
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid token")
+async def me(user: dict = Depends(get_current_user)):
     return _user_out(user)
