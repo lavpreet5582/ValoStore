@@ -192,6 +192,7 @@ export interface StoreResponse {
   kind: string;
   provider: string;
   is_mock_data: boolean;
+  rotation_id: string | null;
   offers: StoreOffer[];
 }
 
@@ -206,10 +207,39 @@ export interface StoreEntry {
   discounted_price: number;
   discount_percentage: number;
   currency: string;
+  market_type: string;
+  rotation_id: string | null;
   expiration_time: string;
   source: string;
   note: string | null;
   created_at: string;
+}
+
+export interface StoreHistorySnapshot {
+  id: string;
+  user_id: string;
+  market_type: string;
+  rotation_id: string;
+  provider: string;
+  is_mock_data: boolean;
+  offers: StoreOffer[];
+  captured_at: string;
+  expiration_time: string | null;
+}
+
+export interface StoreHistoryPage {
+  items: StoreHistorySnapshot[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface StoreHistoryQuery {
+  market_type?: string;
+  date_from?: string;
+  date_to?: string;
+  page?: number;
+  page_size?: number;
 }
 
 export interface StoreEntryInput {
@@ -221,6 +251,7 @@ export interface StoreEntryInput {
   original_price: number;
   discounted_price: number;
   currency?: string;
+  market_type?: "daily" | "night_market";
   expiration_time?: string | null;
   note?: string | null;
 }
@@ -283,6 +314,15 @@ async function authedFetch<T>(path: string, init?: RequestInit): Promise<T> {
     },
     cache: "no-store",
   });
+  if (res.status === 401) {
+    // Expired or invalid session — clear it and send the user to login.
+    localStorage.removeItem("valostore_token");
+    localStorage.removeItem("valostore_user");
+    if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+      window.location.href = "/login";
+    }
+    throw new Error("Session expired — please log in again.");
+  }
   if (res.status === 204) {
     return undefined as T;
   }
@@ -305,8 +345,17 @@ export function getStoreBundles(): Promise<StoreResponse> {
   return authedFetch("/store/bundles");
 }
 
-export function getStoreHistory(): Promise<StoreEntry[]> {
-  return authedFetch("/store/history");
+export function getStoreHistory(
+  query: StoreHistoryQuery = {}
+): Promise<StoreHistoryPage> {
+  const params = new URLSearchParams();
+  if (query.market_type) params.set("market_type", query.market_type);
+  if (query.date_from) params.set("date_from", query.date_from);
+  if (query.date_to) params.set("date_to", query.date_to);
+  if (query.page) params.set("page", String(query.page));
+  if (query.page_size) params.set("page_size", String(query.page_size));
+  const qs = params.toString();
+  return authedFetch(`/store/history${qs ? `?${qs}` : ""}`);
 }
 
 export function addStoreEntry(input: StoreEntryInput): Promise<StoreEntry> {

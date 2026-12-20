@@ -5,6 +5,10 @@ import { addStoreEntry, type StoreEntry } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  SkinSelector,
+  type SelectedSkin,
+} from "@/components/store/skin-selector";
 
 export function ManualEntryForm({
   onAdded,
@@ -12,34 +16,37 @@ export function ManualEntryForm({
   onAdded: (entry: StoreEntry) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({
-    skin_uuid: "",
-    skin_name: "",
-    original_price: "",
-    discounted_price: "",
-    note: "",
-  });
+  const [skin, setSkin] = useState<SelectedSkin | null>(null);
+  const [marketType, setMarketType] = useState<"daily" | "night_market">("daily");
+  const [prices, setPrices] = useState({ original: "", discounted: "" });
+  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  function set(key: keyof typeof form, value: string) {
-    setForm((f) => ({ ...f, [key]: value }));
-  }
-
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (!skin) {
+      setError("Select a skin from the catalogue first.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const entry = await addStoreEntry({
-        skin_uuid: form.skin_uuid.trim(),
-        skin_name: form.skin_name.trim() || null,
-        original_price: Number(form.original_price),
-        discounted_price: Number(form.discounted_price),
-        note: form.note.trim() || null,
+        skin_uuid: skin.skin_uuid,
+        skin_name: skin.skin_name,
+        weapon_name: skin.weapon_name,
+        display_icon: skin.display_icon,
+        content_tier: skin.content_tier,
+        original_price: Number(prices.original),
+        discounted_price: Number(prices.discounted),
+        market_type: marketType,
+        note: note.trim() || null,
       });
       onAdded(entry);
-      setForm({ skin_uuid: "", skin_name: "", original_price: "", discounted_price: "", note: "" });
+      setSkin(null);
+      setPrices({ original: "", discounted: "" });
+      setNote("");
       setOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save entry");
@@ -59,24 +66,32 @@ export function ManualEntryForm({
   return (
     <form
       onSubmit={submit}
-      className="grid gap-3 rounded-xl border bg-card p-5 sm:grid-cols-2"
+      className="grid gap-4 rounded-xl border bg-card p-5 sm:grid-cols-2"
     >
+      <div className="flex flex-col gap-1.5 sm:col-span-2">
+        <Label>Skin</Label>
+        <SkinSelector value={skin} onSelect={setSkin} />
+      </div>
+
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor="me-uuid">Skin UUID</Label>
-        <Input
-          id="me-uuid"
-          required
-          value={form.skin_uuid}
-          onChange={(e) => set("skin_uuid", e.target.value)}
-          placeholder="From the skin detail page URL"
-        />
+        <Label>Market</Label>
+        <select
+          value={marketType}
+          onChange={(e) =>
+            setMarketType(e.target.value as "daily" | "night_market")
+          }
+          className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+        >
+          <option value="daily">Daily store</option>
+          <option value="night_market">Night Market</option>
+        </select>
       </div>
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor="me-name">Skin name (optional)</Label>
+        <Label htmlFor="me-note">Note (optional)</Label>
         <Input
-          id="me-name"
-          value={form.skin_name}
-          onChange={(e) => set("skin_name", e.target.value)}
+          id="me-note"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
         />
       </div>
       <div className="flex flex-col gap-1.5">
@@ -86,8 +101,10 @@ export function ManualEntryForm({
           type="number"
           min={0}
           required
-          value={form.original_price}
-          onChange={(e) => set("original_price", e.target.value)}
+          value={prices.original}
+          onChange={(e) =>
+            setPrices((p) => ({ ...p, original: e.target.value }))
+          }
         />
       </div>
       <div className="flex flex-col gap-1.5">
@@ -97,21 +114,19 @@ export function ManualEntryForm({
           type="number"
           min={0}
           required
-          value={form.discounted_price}
-          onChange={(e) => set("discounted_price", e.target.value)}
-        />
-      </div>
-      <div className="flex flex-col gap-1.5 sm:col-span-2">
-        <Label htmlFor="me-note">Note (optional)</Label>
-        <Input
-          id="me-note"
-          value={form.note}
-          onChange={(e) => set("note", e.target.value)}
+          value={prices.discounted}
+          onChange={(e) =>
+            setPrices((p) => ({ ...p, discounted: e.target.value }))
+          }
         />
       </div>
       {error && <p className="text-sm text-destructive sm:col-span-2">{error}</p>}
+      <p className="text-xs text-muted-foreground sm:col-span-2">
+        Offers expire at the next store rotation (daily reset or weekly Night
+        Market reset, UTC). Limits: 4 daily · 6 Night Market per rotation.
+      </p>
       <div className="flex gap-2 sm:col-span-2">
-        <Button type="submit" disabled={busy}>
+        <Button type="submit" disabled={busy || !skin}>
           {busy ? "Saving…" : "Save offer"}
         </Button>
         <Button type="button" variant="ghost" onClick={() => setOpen(false)}>

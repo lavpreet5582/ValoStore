@@ -69,9 +69,13 @@ API docs: http://localhost:8000/docs
 | `RIOT_API_KEY` | Riot Games API key | — |
 | `RIOT_PLATFORM` | Account API platform (`americas`/`asia`/`europe`) | `asia` |
 | `VALORANT_REGION` | Valorant shard (`na1`, `eu`, `ap`, `kr`, `br`, `latam`) | `ap` |
-| `JWT_SECRET` | Token signing secret (**change in production**) | `dev-secret-change-me` |
+| `JWT_SECRET` | Token signing secret — **required when `DEBUG=false`** | — |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | JWT lifetime | `1440` |
 | `STORE_PROVIDER` | Store data provider: `mock`, `manual`, or `riot` (stub) | `mock` |
+| `STORE_DAILY_RESET_HOUR_UTC` | UTC hour when daily offers rotate | `0` |
+| `STORE_NIGHT_MARKET_RESET_WEEKDAY` | Weekly Night Market reset weekday (0=Mon) | `3` |
+| `STORE_NIGHT_MARKET_RESET_HOUR_UTC` | UTC hour for weekly reset | `0` |
+| `CORS_ORIGINS` | Comma-separated allowed browser origins (never `*` — credentials are used) | `http://localhost:3000` |
 
 ## Frontend setup
 
@@ -86,7 +90,7 @@ App: http://localhost:3000
 
 | Variable | Description | Default |
 |---|---|---|
-| `NEXT_PUBLIC_API_URL` | Backend base URL | `http://localhost:8000` |
+| `NEXT_PUBLIC_API_URL` | Backend base URL — `http://localhost:8000` on desktop; `http://<LAN-IP>:8000` for phones on the same Wi-Fi (also add that origin to backend `CORS_ORIGINS`); your Render URL in production | `http://localhost:8000` |
 
 ## Features
 
@@ -106,7 +110,8 @@ App: http://localhost:3000
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Health check |
+| `GET` | `/health` | Liveness check |
+| `GET` | `/health/db` | Database readiness probe (pings MongoDB) |
 | `POST` | `/api/v1/auth/register` | Create account → JWT |
 | `POST` | `/api/v1/auth/login` | Login → JWT |
 | `GET` | `/api/v1/auth/me` | Current user (Bearer token) |
@@ -120,7 +125,7 @@ App: http://localhost:3000
 | `GET` | `/api/v1/store/daily` | Daily store offers (JWT) |
 | `GET` | `/api/v1/store/night-market` | Night Market offers (JWT) |
 | `GET` | `/api/v1/store/bundles` | Featured bundle offers (JWT) |
-| `GET` | `/api/v1/store/history` | Recorded store entries (JWT) |
+| `GET` | `/api/v1/store/history?market_type=&date_from=&date_to=&page=` | Paginated offer snapshots (JWT) |
 | `POST` | `/api/v1/store/entries` | Add a manual offer (JWT) |
 | `DELETE` | `/api/v1/store/entries/{id}` | Delete a recorded offer (JWT) |
 | `GET` | `/api/v1/store/wallet` | Wallet info from provider (JWT) |
@@ -138,12 +143,31 @@ App: http://localhost:3000
 `app/services/store_provider.py` defines the `StoreProvider` interface (`get_daily_store`, `get_night_market`, `get_featured_bundles`, `get_wallet`, `get_inventory`) with three implementations:
 
 - **`MockStoreProvider`** (default) — deterministic daily-rotating sample offers built from real valorant-api.com skin data (real UUIDs, icons, tiers). Clearly labelled `source: "mock"` / `is_mock_data: true` in API responses and badged "Sample" in the UI.
-- **`ManualStoreProvider`** — serves offers the user entered via `POST /api/v1/store/entries`.
+- **`ManualStoreProvider`** — serves offers the user entered via `POST /api/v1/store/entries`, filtered to the authenticated user, market type, current UTC rotation, and unexpired offers. Limits: 4 daily / 6 Night Market per rotation, enforced atomically via `store_counters`.
 - **`RiotStoreProvider`** — stub returning `501`; reserved for a future **authorized** Riot integration. The app never collects Riot passwords, cookies, or session credentials.
+
+Store rotations are computed in UTC (`app/services/rotation.py`): daily offers reset at `STORE_DAILY_RESET_HOUR_UTC`, Night Market weekly at `STORE_NIGHT_MARKET_RESET_WEEKDAY`/`_HOUR_UTC`. Manual entries default their `expiration_time` to the next rotation boundary; explicit expiration times must be timezone-aware and in the future.
+
+`GET /api/v1/store/history` returns paginated immutable offer snapshots (`user_id`, `rotation_id`, `market_type`, `provider`, `offers`, `captured_at`, `expiration_time`) with `market_type`, `date_from`/`date_to`, `page`, and `page_size` filters. Mock and manual snapshots are distinguishable via `provider`/`is_mock_data`.
 
 ### Database collections
 
-Created/indexed at startup (`app/main.py` lifespan): `wishlists` (unique `user_id+skin_uuid`), `store_entries` (unique `user_id+skin_uuid+source`, sorted by `created_at`), `store_history` (unique per user/kind/rotation), `skin_catalogue` (unique `skin_uuid`, reserved for a synced catalogue), `notification_preferences` (unique `user_id`), `user_settings` (unique `user_id`).
+Created/indexed at startup (`app/main.py` lifespan — startup fails if required indexes cannot be created): `wishlists` (unique `user_id+skin_uuid`), `store_entries` (unique `user_id+skin_uuid+source+market_type+rotation_id`, plus `user_id+created_at`), `store_history` (unique `user_id+market_type+rotation_id+provider`, plus `user_id+captured_at`), `store_counters` (unique per user/market/rotation — enforces offer limits), `skin_catalogue` (unique `skin_uuid`, reserved for a synced catalogue), `notification_preferences` (unique `user_id`), `user_settings` (unique `user_id`).
+
+#### Index migration
+
+The legacy `store_entries` unique index `(user_id, skin_uuid, source)` prevented the same skin appearing in later rotations. `backend/app/services/migrations.py` backfills `market_type`/`rotation_id` on existing documents (derived from `created_at`, no data deleted) and swaps in the rotation-aware compound indexes — idempotent and safe to re-run. **It is never run automatically.** Apply it manually when ready:
+
+```powershell
+cd backend
+python migrate.py
+```
+
+### Security notes
+
+- `JWT_SECRET` has no fallback outside `DEBUG=true`; `settings.validate()` runs at startup and rejects missing secrets and wildcard CORS origins.
+- The frontend clears expired/invalid sessions on any `401` and redirects to `/login`.
+- CORS origins come from `CORS_ORIGINS` (comma-separated). Use explicit dev/LAN/production origins — never `*` with credentials.
 
 ### Testing
 
@@ -152,7 +176,7 @@ cd backend
 python -m pytest tests -q
 ```
 
-Unit tests cover the store providers, pricing math, provider factory, and schema validation (no database required).
+51 unit tests cover providers, rotation boundaries, offer limits (incl. concurrent creation), cross-user isolation, JWT expiry, CORS config, history snapshots, and the index migration (in-memory fakes, no database required). Frontend: `cd frontend && npx tsc --noEmit && npm run build`.
 
 ## Valorant data
 

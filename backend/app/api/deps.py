@@ -20,7 +20,7 @@ async def get_current_user(
     try:
         payload = jwt.decode(
             credentials.credentials,
-            settings.jwt_secret,
+            settings.jwt_signing_secret,
             algorithms=[settings.jwt_algorithm],
         )
     except jwt.PyJWTError:
