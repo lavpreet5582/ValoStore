@@ -7,22 +7,16 @@ The active provider is selected with the STORE_PROVIDER env var:
 """
 
 import random
-import time
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
 from app.core.config import settings
 from app.schemas.store import StoreOffer
-from app.services import valorant_api
+from app.services import rotation, valorant_api
 
 DEFAULT_TIER_PRICE_VP = 1775
-
-
-def _next_utc_midnight() -> datetime:
-    now = datetime.now(timezone.utc)
-    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _tier_price(skin: dict) -> float:
@@ -106,7 +100,11 @@ class MockStoreProvider(StoreProvider):
     is_mock = True
 
     async def _pick(
-        self, count: int, seed: int, discount_range: tuple[int, int], days: int
+        self,
+        count: int,
+        seed: int,
+        discount_range: tuple[int, int],
+        market_type: str,
     ) -> list[StoreOffer]:
         skins, weapon_names = await _catalogue()
         usable = [s for s in skins if s.get("displayIcon") and s.get("uuid")]
@@ -115,12 +113,10 @@ class MockStoreProvider(StoreProvider):
 
         rng = random.Random(seed)
         chosen = rng.sample(usable, min(count, len(usable)))
-        expiration = datetime.now(timezone.utc) + timedelta(days=days)
-        if days == 1:
-            expiration = _next_utc_midnight()
+        expiration = rotation.next_reset(market_type)
 
         offers = []
-        for i, skin in enumerate(chosen):
+        for skin in chosen:
             lo, hi = discount_range
             pct = rng.randint(lo, hi)
             offers.append(
@@ -129,16 +125,19 @@ class MockStoreProvider(StoreProvider):
         return offers
 
     async def get_daily_store(self, user_id: str | None = None) -> list[StoreOffer]:
-        seed = int(time.time() // 86400)
-        return await self._pick(4, seed, (10, 30), days=1)
+        seed = rotation.current_rotation_id("daily")
+        seed = int(seed.rsplit(":", 1)[-1].replace("-", ""))
+        return await self._pick(4, seed, (10, 30), "daily")
 
     async def get_night_market(self, user_id: str | None = None) -> list[StoreOffer]:
-        seed = int(time.time() // 86400) * 7 + 3
-        return await self._pick(6, seed, (25, 60), days=7)
+        seed = rotation.current_rotation_id("night_market")
+        seed = int("".join(c for c in seed if c.isdigit()))
+        return await self._pick(6, seed, (25, 60), "night_market")
 
     async def get_featured_bundles(self, user_id: str | None = None) -> list[StoreOffer]:
-        seed = int(time.time() // (86400 * 7)) + 11
-        return await self._pick(3, seed, (15, 35), days=7)
+        seed = rotation.current_rotation_id("night_market")
+        seed = int("".join(c for c in seed if c.isdigit())) + 11
+        return await self._pick(3, seed, (15, 35), "night_market")
 
     async def get_wallet(self, user_id: str | None = None) -> dict:
         return {
@@ -161,47 +160,60 @@ class ManualStoreProvider(StoreProvider):
     def __init__(self, db):
         self._db = db
 
-    async def _entries(self, user_id: str | None) -> list[dict]:
+    async def _entries(self, user_id: str | None, market_type: str) -> list[dict]:
+        """Active manual entries for the user's current rotation.
+
+        Filters: user, market type, current rotation, and unexpired offers.
+        """
         if not user_id:
             return []
+        now = datetime.now(timezone.utc)
         cursor = self._db["store_entries"].find(
-            {"user_id": user_id, "source": "manual"}
-        ).sort("created_at", -1)
-        return await cursor.to_list(length=50)
+            {
+                "user_id": user_id,
+                "source": "manual",
+                "market_type": market_type,
+                "rotation_id": rotation.current_rotation_id(market_type, now),
+                "expiration_time": {"$gt": now},
+            }
+        ).sort("created_at", 1)
+        return await cursor.to_list(length=rotation.MARKET_LIMITS[market_type])
 
     async def get_daily_store(self, user_id: str | None = None) -> list[StoreOffer]:
-        offers = []
-        for e in await self._entries(user_id):
-            original = float(e.get("original_price", 0))
-            discounted = float(e.get("discounted_price", 0))
-            pct = (
-                round((1 - discounted / original) * 100)
-                if original > 0
-                else 0
-            )
-            offers.append(
-                StoreOffer(
-                    skin_uuid=e["skin_uuid"],
-                    skin_name=e.get("skin_name"),
-                    weapon_name=e.get("weapon_name"),
-                    display_icon=e.get("display_icon"),
-                    content_tier=e.get("content_tier"),
-                    original_price=original,
-                    discounted_price=discounted,
-                    discount_percentage=max(0, min(100, pct)),
-                    currency=e.get("currency", "VP"),
-                    expiration_time=e["expiration_time"],
-                    source="manual",
-                    entry_id=str(e["_id"]),
-                )
-            )
-        return offers
+        return [self._to_offer(e) for e in await self._entries(user_id, "daily")]
 
     async def get_night_market(self, user_id: str | None = None) -> list[StoreOffer]:
-        return []
+        return [
+            self._to_offer(e)
+            for e in await self._entries(user_id, "night_market")
+        ]
 
     async def get_featured_bundles(self, user_id: str | None = None) -> list[StoreOffer]:
         return []
+
+    @staticmethod
+    def _to_offer(e: dict) -> StoreOffer:
+        original = float(e.get("original_price", 0))
+        discounted = float(e.get("discounted_price", 0))
+        pct = (
+            round((1 - discounted / original) * 100)
+            if original > 0
+            else 0
+        )
+        return StoreOffer(
+            skin_uuid=e["skin_uuid"],
+            skin_name=e.get("skin_name"),
+            weapon_name=e.get("weapon_name"),
+            display_icon=e.get("display_icon"),
+            content_tier=e.get("content_tier"),
+            original_price=original,
+            discounted_price=discounted,
+            discount_percentage=max(0, min(100, pct)),
+            currency=e.get("currency", "VP"),
+            expiration_time=e["expiration_time"],
+            source="manual",
+            entry_id=str(e["_id"]),
+        )
 
     async def get_wallet(self, user_id: str | None = None) -> dict:
         return {

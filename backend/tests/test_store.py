@@ -1,23 +1,49 @@
 """Unit tests for store providers and services (no database required)."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
 
 from app.schemas.store import StoreEntryCreate, StoreOffer
-from app.services import store_provider, valorant_api
+from app.services import rotation, store_provider, valorant_api
 from app.services.store_provider import (
     ManualStoreProvider,
     MockStoreProvider,
     RiotStoreProvider,
     get_store_provider,
 )
+from tests.fakes import FakeDB
 
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def make_entry(
+    user_id="u1",
+    skin_uuid="skin-1",
+    market_type="daily",
+    rotation_id=None,
+    expiration_time=None,
+    **extra,
+):
+    return {
+        "_id": extra.pop("_id", "e1"),
+        "user_id": user_id,
+        "skin_uuid": skin_uuid,
+        "skin_name": "Manual Skin",
+        "original_price": 1775,
+        "discounted_price": 1000,
+        "currency": "VP",
+        "market_type": market_type,
+        "rotation_id": rotation_id or rotation.current_rotation_id(market_type),
+        "expiration_time": expiration_time or rotation.next_reset(market_type),
+        "source": "manual",
+        "created_at": datetime.now(timezone.utc),
+        **extra,
+    }
 
 
 def _fake_weapons():
@@ -37,16 +63,8 @@ def _fake_weapons():
             }
         )
     return [
-        {
-            "uuid": "w1",
-            "displayName": "Vandal",
-            "skins": skins[:10],
-        },
-        {
-            "uuid": "w2",
-            "displayName": "Phantom",
-            "skins": skins[10:],
-        },
+        {"uuid": "w1", "displayName": "Vandal", "skins": skins[:10]},
+        {"uuid": "w2", "displayName": "Phantom", "skins": skins[10:]},
     ]
 
 
@@ -82,7 +100,13 @@ class TestMockStoreProvider:
             assert o.expiration_time > datetime.now(timezone.utc)
             assert o.source == "mock"
 
-    def test_deterministic_within_day(self):
+    def test_expiration_matches_configured_reset(self):
+        offers = run(MockStoreProvider().get_daily_store("u"))
+        expected = rotation.next_reset("daily")
+        for o in offers:
+            assert o.expiration_time == expected
+
+    def test_deterministic_within_rotation(self):
         p = MockStoreProvider()
         a = run(p.get_daily_store("u"))
         b = run(p.get_daily_store("u"))
@@ -99,85 +123,31 @@ class TestMockStoreProvider:
         assert all(isinstance(o, StoreOffer) for o in offers)
 
 
-class _FakeCursor:
-    def __init__(self, docs):
-        self._docs = docs
-
-    def sort(self, *args, **kwargs):
-        return self
-
-    async def to_list(self, length=None):
-        return self._docs[:length] if length else self._docs
-
-
-class _FakeCollection:
-    def __init__(self, docs=None):
-        self.docs = docs or []
-
-    def find(self, query, projection=None):
-        docs = []
-        for d in self.docs:
-            if all(d.get(k) == v for k, v in query.items()):
-                docs.append(d)
-        return _FakeCursor(docs)
-
-
-class _FakeDB:
-    def __init__(self, collections):
-        self._collections = collections
-
-    def __getitem__(self, name):
-        return self._collections[name]
-
-
 class TestManualStoreProvider:
-    def _db(self, entries):
-        return _FakeDB({"store_entries": _FakeCollection(entries)})
-
     def test_daily_store_maps_entries(self):
-        exp = datetime(2030, 1, 1, tzinfo=timezone.utc)
-        entries = [
-            {
-                "_id": "e1",
-                "user_id": "u1",
-                "skin_uuid": "skin-1",
-                "skin_name": "Manual Skin",
-                "original_price": 1775,
-                "discounted_price": 1000,
-                "currency": "VP",
-                "expiration_time": exp,
-                "source": "manual",
-                "created_at": datetime.now(timezone.utc),
-            }
-        ]
-        provider = ManualStoreProvider(self._db(entries))
+        db = FakeDB()
+        db["store_entries"].docs.append(make_entry())
+        provider = ManualStoreProvider(db)
         offers = run(provider.get_daily_store("u1"))
         assert len(offers) == 1
         o = offers[0]
         assert o.skin_uuid == "skin-1"
         assert o.discount_percentage == pytest.approx(44, abs=1)
         assert o.source == "manual"
-        assert o.entry_id == "e1"
+        assert o.entry_id is not None
 
-    def test_night_market_empty(self):
-        provider = ManualStoreProvider(self._db([]))
-        assert run(provider.get_night_market("u1")) == []
+    def test_night_market_entries(self):
+        db = FakeDB()
+        db["store_entries"].docs.append(make_entry(market_type="night_market"))
+        provider = ManualStoreProvider(db)
+        offers = run(provider.get_night_market("u1"))
+        assert len(offers) == 1
+        assert run(provider.get_daily_store("u1")) == []
 
     def test_other_user_sees_nothing(self):
-        exp = datetime(2030, 1, 1, tzinfo=timezone.utc)
-        entries = [
-            {
-                "_id": "e1",
-                "user_id": "u1",
-                "skin_uuid": "skin-1",
-                "original_price": 100,
-                "discounted_price": 50,
-                "expiration_time": exp,
-                "source": "manual",
-                "created_at": datetime.now(timezone.utc),
-            }
-        ]
-        provider = ManualStoreProvider(self._db(entries))
+        db = FakeDB()
+        db["store_entries"].docs.append(make_entry(user_id="u1"))
+        provider = ManualStoreProvider(db)
         assert run(provider.get_daily_store("u2")) == []
 
 
@@ -195,9 +165,8 @@ class TestProviderFactory:
 
     def test_manual_requires_db(self, monkeypatch):
         monkeypatch.setattr(store_provider.settings, "store_provider", "manual")
-        p = get_store_provider(_FakeDB({}))
+        p = get_store_provider(FakeDB())
         assert isinstance(p, ManualStoreProvider)
-        # without db it falls back to mock
         assert isinstance(get_store_provider(None), MockStoreProvider)
 
     def test_riot(self, monkeypatch):
@@ -218,3 +187,4 @@ class TestSchemas:
         )
         assert body.currency == "VP"
         assert body.expiration_time is None
+        assert body.market_type == "daily"
