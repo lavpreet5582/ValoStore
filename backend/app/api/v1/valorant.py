@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query
 
+from app.core.config import settings
 from app.services import riot, valorant_api
 
 router = APIRouter()
@@ -28,8 +29,21 @@ async def get_matches(
 
 
 @router.get("/status")
-async def get_status():
-    return await riot.check_access()
+async def get_status(riot_id: str | None = Query(default=None)):
+    """Per-service Riot API availability diagnostics.
+
+    Restricted to development mode (settings.debug). Pass ``riot_id``
+    (name#tag) to additionally probe ACCOUNT-V1 and VAL-MATCH-V1 for that
+    player — player data endpoints require the player's own identifier.
+    """
+    if not settings.debug:
+        raise HTTPException(
+            status_code=403,
+            detail="Riot API diagnostics are restricted to development mode",
+        )
+    if riot_id is not None:
+        _parse_riot_id(riot_id)  # validates name#tag format
+    return await riot.diagnose_services(riot_id=riot_id)
 
 
 @router.get("/weapons")
