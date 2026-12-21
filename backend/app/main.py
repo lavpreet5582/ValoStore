@@ -1,3 +1,4 @@
+import os
 import logging
 from contextlib import asynccontextmanager
 
@@ -57,6 +58,10 @@ async def ensure_indexes():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if os.getenv("CATALOG_ONLY") == "1":
+        yield
+        await client.close()
+        return
     settings.validate()  # fail fast on missing JWT_SECRET / wildcard CORS
     try:
         await ensure_indexes()
@@ -116,8 +121,19 @@ async def health_db():
     """Database readiness probe — pings MongoDB."""
     try:
         await client.admin.command("ping")
-    except PyMongoError as e:
+    except PyMongoError:
         return JSONResponse(
-            {"status": "unavailable", "detail": str(e)}, status_code=503
+            {"status": "unavailable"}, status_code=503
         )
     return {"status": "ok", "database": settings.database_name}
+
+if os.getenv("CATALOG_ONLY") == "1":
+    @app.middleware("http")
+    async def restrict_preview(request: Request, call_next):
+        path = request.url.path
+        if request.method == "GET" and (
+            path in {"/health", "/api/v1/valorant/weapons", "/api/v1/valorant/skins"}
+            or path.startswith("/api/v1/valorant/skins/")
+        ):
+            return await call_next(request)
+        return JSONResponse({"detail": "Catalogue preview only"}, status_code=503)

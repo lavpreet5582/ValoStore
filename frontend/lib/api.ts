@@ -68,7 +68,7 @@ export interface ValorantPlayer {
   puuid: string;
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const API_URL = process.env.NEXT_PUBLIC_BUNDLED === "1" ? (typeof window === "undefined" ? "http://127.0.0.1:8000" : "") : process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export async function getItems(): Promise<Item[]> {
   const res = await fetch(`${API_URL}/api/v1/items/`, { cache: "no-store" });

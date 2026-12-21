@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: valostore
+    runtime: docker
+    region: singapore
+    plan: free
+    branch: master
+    autoDeployTrigger: "off"
+    healthCheckPath: /health/db
+    envVars:
+      - key: MONGODB_URL
+        sync: false
+      - key: DATABASE_NAME
+        value: valostore_preview
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DEBUG
+        value: "false"
+      - key: STORE_PROVIDER
+        value: manual
+      - key: CORS_ORIGINS
+        value: ""

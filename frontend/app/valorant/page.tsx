@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { getValorantWeapons } from "@/lib/api";
-import { ValorantSearch } from "@/components/valorant-search";
 import { WeaponBrowser } from "@/components/weapon-browser";
 
 export default async function ValorantPage() {
@@ -11,14 +10,9 @@ export default async function ValorantPage() {
       <header className="flex flex-col gap-2">
         <h1 className="text-4xl font-bold">Valorant</h1>
         <p className="text-muted-foreground">
-          Browse weapons and skins — live data from the Riot Games API.
+          Browse weapons and skins — catalogue from Valorant-API.com.
         </p>
       </header>
-
-      <section className="flex flex-col gap-4">
-        <h2 className="text-2xl font-semibold">Player lookup</h2>
-        <ValorantSearch />
-      </section>
 
       <section className="flex flex-col gap-4">
         <h2 className="text-2xl font-semibold">Weapons</h2>

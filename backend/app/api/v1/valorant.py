@@ -48,6 +48,8 @@ async def get_weapons():
 
 @router.get("/skins")
 async def get_skins():
+    if not settings.riot_api_key:
+        return await valorant_api.get_skins()
     try:
         skins = await riot.get_skins()
     except HTTPException as e:
