@@ -1,49 +1,44 @@
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException
 
 from app.core.config import settings
 from app.services import riot, valorant_api
 
 router = APIRouter()
 
-
-def _parse_riot_id(riot_id: str) -> tuple[str, str]:
-    game_name, _, tag_line = riot_id.partition("#")
-    if not game_name or not tag_line:
-        raise HTTPException(status_code=400, detail="riot_id must be in name#tag format")
-    return game_name, tag_line
+# Personal account/match data requires verified player consent via Riot
+# Sign-On (RSO), which is not yet implemented. A manually supplied Riot ID
+# is not verified consent, so these routes stay disabled until RSO ships.
+_CONSENT_REQUIRED = HTTPException(
+    status_code=501,
+    detail="Player data endpoints require verified Riot Sign-On consent, "
+    "which is not yet implemented",
+)
 
 
 @router.get("/player")
-async def get_player(riot_id: str = Query(..., description="Riot ID, e.g. name#tag")):
-    game_name, tag_line = _parse_riot_id(riot_id)
-    return await riot.get_player_summary(game_name, tag_line)
+async def get_player():
+    raise _CONSENT_REQUIRED
 
 
 @router.get("/matches")
-async def get_matches(
-    riot_id: str = Query(..., description="Riot ID, e.g. name#tag"),
-    count: int = Query(5, ge=1, le=20),
-):
-    game_name, tag_line = _parse_riot_id(riot_id)
-    return await riot.get_recent_matches(game_name, tag_line, count)
+async def get_matches():
+    raise _CONSENT_REQUIRED
 
 
 @router.get("/status")
-async def get_status(riot_id: str | None = Query(default=None)):
+async def get_status():
     """Per-service Riot API availability diagnostics.
 
-    Restricted to development mode (settings.debug). Pass ``riot_id``
-    (name#tag) to additionally probe ACCOUNT-V1 and VAL-MATCH-V1 for that
-    player — player data endpoints require the player's own identifier.
+    Restricted to development mode (settings.debug). Only non-personal
+    services (VAL-CONTENT-V1, VAL-STATUS-V1) are probed; account and match
+    diagnostics stay disabled until verified RSO consent exists.
     """
     if not settings.debug:
         raise HTTPException(
             status_code=403,
             detail="Riot API diagnostics are restricted to development mode",
         )
-    if riot_id is not None:
-        _parse_riot_id(riot_id)  # validates name#tag format
-    return await riot.diagnose_services(riot_id=riot_id)
+    return await riot.diagnose_services()
 
 
 @router.get("/weapons")
