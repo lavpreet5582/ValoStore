@@ -147,6 +147,8 @@ class TestEndpointUrls:
 
         skins = run(go())
         assert "/val/content/v1/contents" in urls[0]
+        # VAL-CONTENT-V1 routes by VALORANT_REGION, not RIOT_PLATFORM.
+        assert "ap.api.riotgames.com" in urls[0]
         assert skins[0]["uuid"] == "skin-1"
         assert skins[0]["displayName"] == "Prime Vandal"
         assert not any("/val/content/v1/skins" in u for u in urls)
@@ -185,43 +187,39 @@ class TestStatusDiagnostics:
             assert s["access_granted"] is True
             assert isinstance(s["response_time_ms"], int)
             assert s["error"] is None
-        # Player endpoints skipped without consent — no Faker-style probes.
+        # Player endpoints are disabled until verified RSO consent exists.
         for service in ("ACCOUNT-V1", "VAL-MATCH-V1"):
             s = by_service[service]
             assert s["access_granted"] is None
+            assert s["http_status"] is None
             assert "consent" in s["error"]
         blob = json.dumps(result)
         assert FAKE_KEY not in blob
         assert "Faker" not in blob
 
-    def test_diagnostics_with_riot_id_probes_account_and_match(
-        self, riot_key, monkeypatch
-    ):
+    def test_player_endpoints_always_disabled(self, riot_key, monkeypatch):
+        """ACCOUNT-V1/VAL-MATCH-V1 diagnostics stay disabled — a supplied
+        Riot ID is not verified consent, so nothing is ever probed."""
         requested = []
 
         def handler(request):
-            url = str(request.url)
-            requested.append(url)
-            if "by-riot-id" in url:
-                return httpx.Response(200, json={"puuid": "p9"})
-            if "matchlists/by-puuid" in url:
-                return httpx.Response(200, json={"puuid": "p9", "history": []})
-            return self._handler(request)
+            requested.append(str(request.url))
+            return httpx.Response(200, json={})
 
         async def go():
             client = router(handler)
             monkeypatch.setattr(riot, "_client", client)
             try:
-                return await riot.diagnose_services(riot_id="Some Name#TAG")
+                return await riot.diagnose_services()
             finally:
                 await client.aclose()
 
         result = run(go())
         by_service = {s["service"]: s for s in result["services"]}
-        assert by_service["ACCOUNT-V1"]["http_status"] == 200
-        assert by_service["ACCOUNT-V1"]["access_granted"] is True
-        assert by_service["VAL-MATCH-V1"]["http_status"] == 200
-        assert any("matchlists/by-puuid/p9" in u for u in requested)
+        assert by_service["ACCOUNT-V1"]["access_granted"] is None
+        assert by_service["VAL-MATCH-V1"]["access_granted"] is None
+        # Only content + status endpoints were actually requested.
+        assert not any("account/v1" in u or "match/v1" in u for u in requested)
 
     def test_error_status_mapping(self, riot_key, monkeypatch):
         codes = {
@@ -243,13 +241,24 @@ class TestStatusDiagnostics:
         assert c["http_status"] == 401 and c["access_granted"] is False
         assert "invalid" in c["error"]
         s = by_service["VAL-STATUS-V1"]
-        assert s["http_status"] == 429 and s["access_granted"] is True
+        assert s["http_status"] == 429 and s["access_granted"] is None
         assert s["error"] == "rate limited"
         blob = json.dumps(result)
         assert FAKE_KEY not in blob
 
-    def test_all_error_codes_handled(self, riot_key, monkeypatch):
-        for code, expected_granted in ((403, False), (404, True), (500, True)):
+    def test_access_granted_interpretation(self, riot_key, monkeypatch):
+        """2xx -> True, 401/403 -> False, 404/429/5xx -> None."""
+        cases = {
+            200: True,
+            201: True,
+            401: False,
+            403: False,
+            404: None,
+            429: None,
+            500: None,
+            503: None,
+        }
+        for code, expected in cases.items():
             async def go():
                 client = router(lambda r: httpx.Response(code, json={}))
                 monkeypatch.setattr(riot, "_client", client)
@@ -258,10 +267,26 @@ class TestStatusDiagnostics:
                 finally:
                     await client.aclose()
 
-            entry, _ = run(go())
+            entry = run(go())
             assert entry["http_status"] == code
-            assert entry["access_granted"] is expected_granted
-            assert entry["error"]
+            assert entry["access_granted"] is expected
+
+    def test_network_error_gives_null_access(self, riot_key, monkeypatch):
+        def handler(request):
+            raise httpx.ConnectError("boom")
+
+        async def go():
+            client = router(handler)
+            monkeypatch.setattr(riot, "_client", client)
+            try:
+                return await riot._probe("X", "e", "https://x.test/")
+            finally:
+                await client.aclose()
+
+        entry = run(go())
+        assert entry["http_status"] is None
+        assert entry["access_granted"] is None
+        assert entry["error"]
 
     def test_missing_api_key(self, monkeypatch):
         monkeypatch.setattr(settings, "riot_api_key", "")
@@ -285,15 +310,20 @@ class TestStatusDiagnostics:
             client = router(lambda r: self._handler(r))
             monkeypatch.setattr(riot, "_client", client)
             try:
-                return await valorant_api_router.get_status(riot_id=None)
+                return await valorant_api_router.get_status()
             finally:
                 await client.aclose()
 
         result = run(go())
         assert "services" in result
 
-    def test_status_endpoint_validates_riot_id(self, monkeypatch):
-        monkeypatch.setattr(settings, "debug", True)
-        with pytest.raises(HTTPException) as exc:
-            run(valorant_api_router.get_status(riot_id="no-tag-separator"))
-        assert exc.value.status_code == 400
+    def test_player_and_match_routes_require_consent(self):
+        """Existing player/match routes enforce the same consent rules —
+        disabled until verified RSO consent is implemented."""
+        for endpoint in (
+            valorant_api_router.get_player,
+            valorant_api_router.get_matches,
+        ):
+            with pytest.raises(HTTPException) as exc:
+                run(endpoint())
+            assert exc.value.status_code == 501

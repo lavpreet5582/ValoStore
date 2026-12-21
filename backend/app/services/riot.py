@@ -20,9 +20,9 @@ from fastapi import HTTPException
 
 from app.core.config import settings
 
-# ACCOUNT-V1 and VAL-CONTENT-V1 are routed by Riot platform
-# (americas/asia/europe/...); VAL-MATCH-V1 and VAL-STATUS-V1 by the
-# VALORANT regional routing value (ap/na/eu/kr/latam/br).
+# ACCOUNT-V1 is routed by Riot platform (americas/asia/europe/...);
+# VAL-CONTENT-V1, VAL-MATCH-V1 and VAL-STATUS-V1 by the VALORANT
+# regional routing value (ap/na/eu/kr/latam/br).
 PLATFORM_BASE = "https://{platform}.api.riotgames.com"
 REGION_BASE = "https://{region}.api.riotgames.com"
 
@@ -164,7 +164,7 @@ async def get_recent_matches(game_name: str, tag_line: str, count: int = 5) -> d
 async def get_content() -> dict:
     """Fetch the consolidated VAL-CONTENT-V1 catalog (English locale)."""
     return await _get_json(
-        _platform_url("/val/content/v1/contents"), params={"locale": "en-US"}
+        _region_url("/val/content/v1/contents"), params={"locale": "en-US"}
     )
 
 
@@ -188,8 +188,8 @@ async def get_skins() -> list[dict]:
 
 async def _probe(
     service: str, endpoint: str, url: str, params: dict | None = None
-) -> tuple[dict, httpx.Response | None]:
-    """Probe one Riot endpoint; returns (sanitized entry, raw response)."""
+) -> dict:
+    """Probe one Riot endpoint and report sanitized availability."""
     entry = {
         "service": service,
         "endpoint": endpoint,
@@ -200,7 +200,7 @@ async def _probe(
     }
     if not settings.riot_api_key:
         entry["error"] = "RIOT_API_KEY is not configured"
-        return entry, None
+        return entry
 
     start = time.perf_counter()
     try:
@@ -208,19 +208,24 @@ async def _probe(
     except httpx.TimeoutException:
         entry["response_time_ms"] = round((time.perf_counter() - start) * 1000)
         entry["error"] = "request timed out"
-        return entry, None
+        return entry
     except httpx.HTTPError as e:
         entry["response_time_ms"] = round((time.perf_counter() - start) * 1000)
         entry["error"] = _sanitize(e)
-        return entry, None
+        return entry
 
     elapsed = round((time.perf_counter() - start) * 1000)
     code = resp.status_code
     entry["http_status"] = code
     entry["response_time_ms"] = elapsed
-    # 401/403 mean the key was rejected; anything else (incl. 404/429/5xx)
-    # means the request was authorized and reached the service.
-    entry["access_granted"] = code not in (401, 403)
+    # access_granted: 2xx -> True, 401/403 -> False, anything else
+    # (404/429/5xx, network errors) -> None (inconclusive).
+    if 200 <= code < 300:
+        entry["access_granted"] = True
+    elif code in (401, 403):
+        entry["access_granted"] = False
+    else:
+        entry["access_granted"] = None
 
     if code == 401:
         entry["error"] = "invalid or expired API key"
@@ -234,97 +239,46 @@ async def _probe(
         entry["error"] = "upstream server error"
     elif code != 200:
         entry["error"] = "unexpected response"
-    return entry, resp
+    return entry
 
 
-async def diagnose_services(riot_id: str | None = None) -> dict:
+async def diagnose_services() -> dict:
     """Per-service availability diagnostics for the configured API key.
 
-    ACCOUNT-V1 and VAL-MATCH-V1 are only probed when a player-supplied
-    ``riot_id`` is provided — match/account data requires the player's own
-    identifier (consent). No hardcoded account probes are performed.
+    Only non-personal services are probed: VAL-CONTENT-V1 and
+    VAL-STATUS-V1. ACCOUNT-V1 and VAL-MATCH-V1 expose personal player data
+    and stay disabled until a verified Riot Sign-On consent flow exists —
+    a manually supplied Riot ID is NOT verified consent.
     """
-    services = []
-    for service, endpoint, url, params in (
-        (
+    services = [
+        await _probe(
             "VAL-CONTENT-V1",
             "GET /val/content/v1/contents",
-            _platform_url("/val/content/v1/contents"),
-            {"locale": "en-US"},
+            _region_url("/val/content/v1/contents"),
+            params={"locale": "en-US"},
         ),
-        (
+        await _probe(
             "VAL-STATUS-V1",
             "GET /val/status/v1/platform-data",
             _region_url("/val/status/v1/platform-data"),
-            None,
         ),
-    ):
-        entry, _ = await _probe(service, endpoint, url, params=params)
-        services.append(entry)
-
-    account_url = (
-        _platform_url(
-            "/riot/account/v1/accounts/by-riot-id/"
-            f"{quote(riot_id.partition('#')[0])}/{quote(riot_id.partition('#')[2])}"
-        )
-        if riot_id
-        else None
-    )
-
-    if account_url:
-        account_entry, account_resp = await _probe(
-            "ACCOUNT-V1",
-            "GET /riot/account/v1/accounts/by-riot-id/{riot_id}",
-            account_url,
-        )
-        services.append(account_entry)
-
-        puuid = None
-        if account_resp is not None and account_resp.status_code == 200:
-            try:
-                puuid = account_resp.json().get("puuid")
-            except Exception:
-                puuid = None
-
-        if puuid:
-            match_entry, _ = await _probe(
-                "VAL-MATCH-V1",
-                "GET /val/match/v1/matchlists/by-puuid/{puuid}",
-                _region_url(f"/val/match/v1/matchlists/by-puuid/{puuid}"),
-            )
-            services.append(match_entry)
-        else:
-            services.append(
-                {
-                    "service": "VAL-MATCH-V1",
-                    "endpoint": "GET /val/match/v1/matchlists/by-puuid/{puuid}",
-                    "http_status": None,
-                    "access_granted": None,
-                    "response_time_ms": None,
-                    "error": "skipped — no puuid (account lookup failed or consent not provided)",
-                }
-            )
-    else:
-        for service, endpoint in (
-            (
-                "ACCOUNT-V1",
-                "GET /riot/account/v1/accounts/by-riot-id/{riot_id}",
-            ),
-            (
-                "VAL-MATCH-V1",
-                "GET /val/match/v1/matchlists/by-puuid/{puuid}",
-            ),
-        ):
-            services.append(
-                {
-                    "service": service,
-                    "endpoint": endpoint,
-                    "http_status": None,
-                    "access_granted": None,
-                    "response_time_ms": None,
-                    "error": "skipped — requires a player-supplied riot_id (consent)",
-                }
-            )
+        {
+            "service": "ACCOUNT-V1",
+            "endpoint": "GET /riot/account/v1/accounts/by-riot-id/{riot_id}",
+            "http_status": None,
+            "access_granted": None,
+            "response_time_ms": None,
+            "error": "disabled — requires verified Riot Sign-On consent (not yet implemented)",
+        },
+        {
+            "service": "VAL-MATCH-V1",
+            "endpoint": "GET /val/match/v1/matchlists/by-puuid/{puuid}",
+            "http_status": None,
+            "access_granted": None,
+            "response_time_ms": None,
+            "error": "disabled — requires verified Riot Sign-On consent (not yet implemented)",
+        },
+    ]
 
     return {
         "platform": settings.riot_platform,
