@@ -1,0 +1,11 @@
+export default function Page() {
+  return <main className="mx-auto max-w-3xl space-y-8 px-6 py-14">
+    <h1 className="text-4xl font-bold">Privacy policy</h1>
+    <section><h2 className="mb-2 text-xl font-semibold">Who runs ValoStore</h2><p className="leading-7 text-muted-foreground">Lavpreet Singh operates this independent companion app. You can browse the catalogue without signing in. This notice covers the version dated 26 December 2026.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">What we store and why</h2><p className="leading-7 text-muted-foreground">We store your email and a password hash to authenticate you. Your wishlist, manually entered offers, notes, history, rotation counts, VP pack settings and notification preferences let you use the same account across devices. We never ask for Riot credentials. We do not retrieve your in-game store.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">Your device</h2><p className="leading-7 text-muted-foreground">The browser stores your session token and profile locally. The service worker may cache pages and assets. Sign out on shared devices and clear site data to remove cached files.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">Service providers</h2><p className="leading-7 text-muted-foreground">Render hosts the app and may log IP addresses, request paths and errors. MongoDB Atlas stores account records. Catalogue media may load from external hosts including Valorant-API.com, which receive browser request information. Avoid personal details in notes.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">Retention and deletion</h2><p className="leading-7 text-muted-foreground">We keep account records while your account exists. Removing an offer can leave a historical snapshot. In Settings, open Delete ValoStore account and confirm with your ValoStore password to remove your account and associated records from the active database. Provider backups and logs may persist under their retention schedules.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">Questions and corrections</h2><p className="leading-7 text-muted-foreground">See <a className="underline" href="/contact">Contact</a> for help with your information. Never post account details publicly.</p></section>
+  </main>;
+}
