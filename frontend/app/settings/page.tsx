@@ -1,4 +1,5 @@
 "use client";
+import { DeleteAccount } from "@/components/delete-account";
 
 import { useEffect, useState } from "react";
 import {
@@ -145,6 +146,7 @@ function Settings() {
         </div>
         <VPConverter />
       </section>
+      <DeleteAccount />
     </main>
   );
 }

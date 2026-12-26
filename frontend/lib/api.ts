@@ -423,3 +423,12 @@ export function updateUserSettings(settings: {
     body: JSON.stringify(settings),
   });
 }
+
+export async function deleteAccount(password: string) {
+  await authedFetch<void>("/auth/me", {
+    method: "DELETE", body: JSON.stringify({ password }),
+  });
+  localStorage.removeItem("valostore_token");
+  localStorage.removeItem("valostore_user");
+  window.location.replace("/");
+}

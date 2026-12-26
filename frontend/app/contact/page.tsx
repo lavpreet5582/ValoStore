@@ -1,61 +1,8 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-
-export default function ContactPage() {
-  return (
-    <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-8 px-6 py-16">
-      <header className="flex flex-col gap-2">
-        <h1 className="text-4xl font-bold">Contact us</h1>
-        <p className="text-muted-foreground">
-          Get in touch with the ValoStore team.
-        </p>
-      </header>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-lg">Email</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <a
-              href="mailto:support@valostore.gg"
-              className="text-primary underline-offset-4 hover:underline"
-            >
-              support@valostore.gg
-            </a>
-            <p className="mt-2 text-sm text-muted-foreground">
-              We usually reply within 24–48 hours.
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-lg">Discord</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="text-sm text-muted-foreground">
-              Join our community server for announcements, drops, and quick
-              questions.
-            </p>
-            <p className="mt-2 text-sm font-medium">discord.gg/valostore</p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-lg">Before you write</CardTitle>
-        </CardHeader>
-        <CardContent className="text-sm text-muted-foreground">
-          <p>
-            For order issues, account problems, or refunds, check the{" "}
-            <a href="/support" className="text-primary underline-offset-4 hover:underline">
-              Support page
-            </a>{" "}
-            first — most questions are answered there.
-          </p>
-        </CardContent>
-      </Card>
-    </main>
-  );
+export default function Page() {
+  return <main className="mx-auto max-w-3xl space-y-8 px-6 py-14">
+    <h1 className="text-4xl font-bold">Contact ValoStore</h1>
+    <section><h2 className="mb-2 text-xl font-semibold">Report a technical issue</h2><p className="leading-7 text-muted-foreground">Use <a className="underline" href="https://github.com/lavpreet5582/ValoStore/issues/new">GitHub Issues</a> for public bug reports. Include the affected page, device and steps. Leave out your email, passwords, tokens and screenshots containing personal information.</p></section>
+    <section><h2 className="mb-2 text-xl font-semibold">Account and privacy</h2><p className="leading-7 text-muted-foreground">You can delete your account in Settings. Never share a password or sign-in code. For questions about Riot purchases, contact Riot Support directly.</p></section>
+    {process.env.SUPPORT_EMAIL && <a className="block underline" href={"mailto:" + process.env.SUPPORT_EMAIL}>Email support privately</a>}
+  </main>;
 }

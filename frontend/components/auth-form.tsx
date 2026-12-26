@@ -78,6 +78,7 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
             />
           </div>
           {error && <p className="text-sm text-destructive">{error}</p>}
+          {mode === "signup" && <label className="text-sm"><input type="checkbox" required /> I agree to the <Link className="underline" href="/terms">Terms</Link> and have read the <Link className="underline" href="/privacy">Privacy Policy</Link>.</label>}
           <Button type="submit" disabled={loading}>
             {loading ? "Please wait…" : isSignup ? "Sign up" : "Log in"}
           </Button>

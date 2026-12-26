@@ -23,6 +23,7 @@ export function ProviderStatus({
         />
         {provider}
       </span>
+      {provider === "manual" && <span>Offers you enter in History. No automatic Riot sync.</span>}
       {isMock && (
         <span className="text-muted-foreground">
           Sample data — not your real store

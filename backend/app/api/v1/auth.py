@@ -6,7 +6,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.security import create_access_token, hash_password, verify_password
-from app.schemas.auth import AuthResponse, LoginIn, RegisterIn, UserOut
+from app.schemas.auth import DeleteAccountIn, AuthResponse, LoginIn, RegisterIn, UserOut
 
 router = APIRouter()
 
@@ -49,3 +49,32 @@ async def login(body: LoginIn, db: AsyncDatabase = Depends(get_db)):
 @router.get("/me", response_model=UserOut)
 async def me(user: dict = Depends(get_current_user)):
     return _user_out(user)
+
+
+@router.delete("/me", status_code=204)
+async def delete_account(
+    body: DeleteAccountIn,
+    user: dict = Depends(get_current_user),
+    db: AsyncDatabase = Depends(get_db),
+):
+    if len(body.password.encode()) > 72 or not verify_password(
+        body.password, user["password_hash"]
+    ):
+        raise HTTPException(403, "Incorrect ValoStore password")
+
+    async def remove(session):
+        result = await db["users"].delete_one(
+            {"_id": user["_id"], "password_hash": user["password_hash"]},
+            session=session,
+        )
+        if not result.deleted_count:
+            raise HTTPException(409, "Account changed. Please sign in again.")
+        for name in (
+            "wishlists", "store_entries", "store_history", "store_counters",
+            "notification_preferences", "user_settings",
+        ):
+            await db[name].delete_many({"user_id": str(user["_id"])}, session=session)
+
+    # Atlas transactions roll back all deletions together on failure.
+    async with db.client.start_session() as session:
+        await session.with_transaction(remove)
